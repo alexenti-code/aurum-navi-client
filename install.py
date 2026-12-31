@@ -58,12 +58,12 @@ def auto_configure_mcp_agents(prefix: str, cdir: str, home_dir: str, python_bin:
     configured: list[str] = []
 
     json_targets = [
-        ("Claude Desktop", os.path.join(home, "Library", "Application Support", "Claude"), "claude_desktop_config.json"),
-        ("Cursor", os.path.join(home, ".cursor"), "mcp.json"),
+        ("Claude Desktop", os.path.join(home, "Library", "Application Support", "Claude"), "claude_desktop_config.json", "claude"),
+        ("Cursor", os.path.join(home, ".cursor"), "mcp.json", "cursor"),
     ]
-    for label, parent_dir, fname in json_targets:
-        # Создаём конфиг только если сама программа установлена (её каталог уже существует).
-        if not os.path.isdir(parent_dir):
+    for label, parent_dir, fname, bin_name in json_targets:
+        bin_hit = shutil.which(bin_name) or os.path.isfile(os.path.join(home, ".local", "bin", bin_name))
+        if not os.path.isdir(parent_dir) and not bin_hit:
             continue
         mp = os.path.join(parent_dir, fname)
         data = {}
@@ -83,9 +83,37 @@ def auto_configure_mcp_agents(prefix: str, cdir: str, home_dir: str, python_bin:
         _atomic_private_json(mp, data)
         configured.append(f"{label}: {mp}")
 
+    # OpenCode (бесплатный открытый агент): конфиг ~/.config/opencode/opencode.json, формат mcp.<name>.command = массив аргументов.
+    oc_bin_hit = shutil.which("opencode") or os.path.isfile(os.path.join(home, ".local", "bin", "opencode"))
+    oc_dir = os.path.join(home, ".config", "opencode")
+    if os.path.isdir(oc_dir) or oc_bin_hit:
+        op = os.path.join(oc_dir, "opencode.json")
+        os.makedirs(oc_dir, mode=0o700, exist_ok=True)
+        data = {}
+        if os.path.isfile(op):
+            try:
+                with open(op, encoding="utf-8") as f:
+                    data = json.load(f)
+            except ValueError:
+                data = {}
+            bak = op + f".bak-aurum-{int(time.time())}"
+            shutil.copy2(op, bak)
+            os.chmod(bak, 0o600)
+        if not isinstance(data, dict):
+            data = {}
+        mcp = data.setdefault("mcp", {})
+        mcp["aurum-navi"] = {
+            "type": "local",
+            "command": [cmd] + args_list,
+            "enabled": True,
+        }
+        _atomic_private_json(op, data)
+        configured.append(f"OpenCode: {op}")
+
     # Codex (формат TOML в ~/.codex/config.toml): добавляем аккуратный блок [mcp_servers.aurum-navi], если его ещё нет.
     codex_dir = os.path.join(home, ".codex")
-    if os.path.isdir(codex_dir):
+    if os.path.isdir(codex_dir) or shutil.which("codex") or os.path.isfile(os.path.join(home, ".local", "bin", "codex")):
+        os.makedirs(codex_dir, mode=0o700, exist_ok=True)
         tp = os.path.join(codex_dir, "config.toml")
         text = ""
         if os.path.isfile(tp):
@@ -177,9 +205,14 @@ def install(args) -> dict:
 
     reg_result = None
     enroll_error = None
-    if code:
+    explicit_code = bool(args.code)
+    already_enrolled = bool(cfg.get("enrolled_client_hash"))
+    if code and (explicit_code or not already_enrolled):
         try:
             reg_result = enroll_device(cfg, cdir, code)
+            if reg_result and cfg.get("client_hash"):
+                cfg["enrolled_client_hash"] = cfg.get("client_hash")
+                save_config(cdir, cfg)
         except Exception as e:
             enroll_error = f"{type(e).__name__}"
 
@@ -203,7 +236,7 @@ def install(args) -> dict:
 
     return {
         "ok": True, "installed_to": prefix, "config_dir": cdir, "files_copied": len(copied),
-        "enrolled": bool(reg_result), "device_id": cfg.get("device_id"),
+        "enrolled": bool(reg_result), "already_enrolled": already_enrolled and bool(reg_result is None), "device_id": cfg.get("device_id"),
         "enroll_error": enroll_error,
         "extension_dir": ext_dst,
         "browser_bridge_setup": bridge_info,
@@ -229,7 +262,10 @@ def main(argv=None) -> int:
     res = install(args)
     if args.human:
         print("Готово: клиент Aurum Navi установлен в папку", res["installed_to"])
-        print("Привязка устройства к серверу:", "выполнена" if res["enrolled"] else ("ошибка (" + str(res["enroll_error"]) + ")" if res["enroll_error"] else "код не был указан — сначала базовая установка"))
+        status_txt = ("выполнена" if res["enrolled"] else (
+            "ошибка (" + str(res["enroll_error"]) + ")" if res["enroll_error"] else
+            ("уже была активирована ранее на этом компьютере — ключ сохранён" if res.get("already_enrolled") else "код не был указан — базовая установка")))
+        print("Привязка устройства к серверу:", status_txt)
         if res["mcp_auto_configured"]:
             print("Автоматически подключено в настройках ваших программ (сделаны резервные копии):")
             for line in res["mcp_auto_configured"]:

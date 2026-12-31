@@ -60,7 +60,7 @@ TOOLS_SPEC = [
             "type": "object",
             "properties": {
                 "url": {"type": "string"},
-                "expect": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Словарь критериев ключ: ожидаемая подстрока для проверки в тексте"},
+                "expect": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Необязательная проверка ТОЧНОЙ подстроки (не смысловой поиск!). Обычно оставляйте {} и читайте поле content самостоятельно — не делайте вывод об отсутствии данных только по полю missing в критериях."},
                 "max_chars": {"type": "integer", "minimum": 200, "maximum": 200000, "default": 12000},
             },
             "required": ["url"],
@@ -68,7 +68,7 @@ TOOLS_SPEC = [
     },
     {
         "name": "aurum_search",
-        "description": "Выполнить поиск и предварительно профильтровать домены-кандидаты через оракул Aurum Navi. Домены с вердиктом skip (включая заблокированные регулятором) исключаются из списка кандидатов.",
+        "description": "Вернуть заголовки и ссылки-кандидаты из поиска, отфильтрованные по оракулу. НЕ читает текст страниц: для проверки фактов обязательно открой ссылки через aurum_fetch. Если подключён мост браузера пользователя — поиск идёт в вашем браузере (текст запроса не отправляется на наш сервер, серверу передаются только домены кандидатов для проверки). Домены с вердиктом skip (включая заблокированные регулятором) исключаются.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -111,9 +111,10 @@ def default_build_response(mode: str, query: str, **kwargs):
 
 class AurumMCPTools:
     def __init__(self, oracle_client=None, build_response_fn=None, sign_priv=None,
-                 domain_normalizer=None, browser_fetch_fn=None, report_observations: bool = True):
+                 domain_normalizer=None, browser_fetch_fn=None, browser_search_fn=None, report_observations: bool = True):
         self.oracle = oracle_client
         self.browser_fetch_fn = browser_fetch_fn
+        self.browser_search_fn = browser_search_fn
         self.report_observations = bool(report_observations)
         self._build_response = build_response_fn or default_build_response
         # Ключ подписи паспорта факта: переданный явно или ключ устройства клиента оракула.
@@ -189,8 +190,13 @@ class AurumMCPTools:
         return summary
 
     def tool_fetch(self, url, expect: dict, max_chars: int) -> dict:
-        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
-            raise ValueError("url должен начинаться с http:// или https://")
+        if not isinstance(url, str) or not url.strip():
+            raise ValueError("Нужен непустой адрес страницы (URL) или домен")
+        url = url.strip()
+        if not url.startswith(("http://", "https://")):
+            if " " in url or url.startswith("/"):
+                raise ValueError("url должен начинаться с http:// или https:// (или быть доменом, например ozon.ru)")
+            url = "https://" + url.lstrip("/")
         max_chars = max(200, min(int(max_chars), 200000))
         host = urlparse(url).hostname or ""
         vr_channel = None
@@ -220,7 +226,9 @@ class AurumMCPTools:
 
         # Автоматический второй канал: если сервер рекомендует личный браузер или простой запрос упёрся в защиту,
         # а мост к расширению браузера доступен — читаем в сессии пользователя и измеряем честный результат этого канала.
-        need_session = (vr_channel == "session_owner") or (not resp.get("ok") and resp.get("suggested_channel") == "session_owner")
+        # Если простой запрос не удался по ЛЮБОЙ причине (включая HTTP 200 с пустой JS-заглушкой empty_or_stub)
+        # или сервер сразу советует session_owner — при подключённом браузерном мосте пробуем личную сессию браузера.
+        need_session = bool(self.browser_fetch_fn is not None and ((vr_channel == "session_owner") or not resp.get("ok")))
         if need_session and self.browser_fetch_fn is not None:
             try:
                 pre = self.browser_fetch_fn(url)
@@ -268,11 +276,51 @@ class AurumMCPTools:
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query не должен быть пустым")
         max_chars = max(200, min(int(max_chars), 200000))
-        raw = self._build_response("search", query, need=need, max_chars=max_chars)
-        sr_report = self._report_observation(raw.get("observation")) if isinstance(raw.get("observation"), dict) else None
+        raw = None
+        bridge_used = False
+        sr_report = None
+        title_by_url = {}
+        # 1. Основной путь: поиск через браузер пользователя (мост к расширению), если мост доступен.
+        if self.browser_search_fn is not None:
+            try:
+                bres = self.browser_search_fn(query, max_chars)
+                bitems = (bres or {}).get("items") if isinstance(bres, dict) else None
+                if isinstance(bitems, list) and bitems:
+                    links_lines = []
+                    for it in bitems[:25]:
+                        u_it = str((it or {}).get("url") or "").strip()
+                        t_it = str((it or {}).get("title") or u_it).strip()
+                        if u_it.startswith(("http://", "https://")):
+                            title_by_url[u_it] = t_it
+                            links_lines.append(f"{t_it}\n{u_it}")
+                    if links_lines:
+                        raw = {"ok": True, "links": [ln.split("\n")[-1] for ln in links_lines], "content": "\n\n".join(links_lines)}
+                        bridge_used = True
+            except Exception:
+                raw = None
+        # 2. Запасной путь: лёгкий HTTP-поиск с проверкой релевантности выдачи.
+        if raw is None:
+            raw = self._build_response("search", query, need=need, max_chars=max_chars)
+            sr_report = self._report_observation(raw.get("observation")) if isinstance(raw.get("observation"), dict) else None
+            rl = raw.get("links") if isinstance(raw.get("links"), list) else []
+            rt = raw.get("titles") if isinstance(raw.get("titles"), list) else []
+            for idx_u, u_t in enumerate(rl):
+                if idx_u < len(rt) and rt[idx_u]:
+                    title_by_url[str(u_t)] = str(rt[idx_u])
         links_list = raw.get("links") if isinstance(raw.get("links"), list) else None
         content = "\n".join(links_list) if links_list else (raw.get("content") or "")
         urls = extract_candidate_urls(content)
+        if not urls and raw.get("ok") is False:
+            # Честный отказ вместо ok:true с пустыми кандидатами — агент не должен ходить на выдуманные адреса.
+            return {
+                "ok": False, "query": query, "content": "",
+                "candidates": [], "filtered_out": [],
+                "search_via_browser_bridge": bridge_used,
+                "error": (raw.get("error") or {"code": "search_no_results", "message": "Поиск не дал ссылок"}),
+                "next_step": (raw.get("next_step") or {"action": "open_known_domain_or_retry_browser",
+                              "detail": "Откройте известный домен напрямую через aurum_fetch или уточните поисковый запрос. Не используйте демонстрационные адреса вроде example.com как источник данных."}),
+                "oracle_verified": False,
+            }
 
         # Домены в порядке их первого появления в выдаче.
         dom_order: list[str] = []
@@ -309,7 +357,7 @@ class AurumMCPTools:
                 skipped.append({"domain": nd, "reason_codes": v.get("reason_codes", []), "regulator_block": RKN_VERDICT_KEY in (v.get("reason_codes") or [])})
                 continue
             for u in dom_to_urls[nd]:
-                item = {"url": u, "domain": nd, "verdict": v}
+                item = {"title": title_by_url.get(u, u), "url": u, "domain": nd, "verdict": v}
                 if v and v.get("trust") == "prefer":
                     prefer.append(item)
                 elif v and v.get("trust") == "caution":
@@ -318,10 +366,14 @@ class AurumMCPTools:
                     other.append(item)
 
         ranked = prefer + caution + other
-        lines = [f"Кандидаты, прошедшие фильтр оракула ({len(ranked)} шт.; отсеяно доменов: {len(skipped)}):"]
+        lines = [
+            f"ВНИМАНИЕ: ниже ТОЛЬКО заголовки и ссылки из поисковой выдачи и оценка домена оракулом ({len(ranked)} шт.; отсеяно доменов: {len(skipped)}).",
+            "Текст самих страниц ещё НЕ прочитан! Нельзя писать «подтверждено по тексту страницы», пока не вызван инструмент aurum_fetch и факт не найден в поле content ответа.",
+            "",
+        ]
         for idx, it in enumerate(ranked[:30], 1):
             trust_label = (it["verdict"] or {}).get("trust", "unverified")
-            lines.append(f"{idx}. [{trust_label}] {it['url']}")
+            lines.append(f"{idx}. [{trust_label}] {it.get('title') or it['url']}\n   {it['url']}")
         if skipped:
             lines.append(f"Оракул отсеял доменов кандидатов: {len(skipped)} (не открывать их без отдельного основания; причины в поле filtered_out).")
 
@@ -331,6 +383,9 @@ class AurumMCPTools:
             "content": "\n".join(lines),
             "candidates": ranked,
             "filtered_out": skipped,
+            "search_via_browser_bridge": bridge_used,
+            "text_read": False,
+            "next_step": {"action": "read_selected_urls_with_aurum_fetch", "detail": "Выберите 2–4 подходящих URL из candidates и откройте их через aurum_fetch (url=..., expect={}), затем проверяйте факты по тексту content."},
             "search_source_report": sr_report,
             "oracle_verified": bool(self.oracle is not None and verdict_map),
         }
@@ -381,9 +436,10 @@ class MCPServerStdio:
             try:
                 result = self.tools.call(name, args)
                 text = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+                # Логический отказ (страница не открылась, поиск пуст, нужен другой канал) — это обычный
+                # структурированный ответ для агента (внутри ok:false, error, next_step), а не сбой протокола MCP.
+                # isError=True ставится только в ветке except при неверных параметрах или исключении.
                 is_err = False
-                if isinstance(result, dict) and result.get("ok") is False:
-                    is_err = True
                 return {
                     "jsonrpc": "2.0", "id": mid,
                     "result": {

@@ -237,7 +237,7 @@ def main(argv=None) -> int:
                 expect[k.strip()] = v.strip()
         r = reader.fetch_measured(args.url, expect=expect)
         observations = [r["observation"]]
-        if vr_channel == "session_owner" or (not r["ok"] and r.get("suggested_channel") == "session_owner"):
+        if vr_channel == "session_owner" or not r["ok"]:
             try:
                 import companion_bridge
                 pre = companion_bridge.fetch_via_browser(args.url, config_dir=cdir)
@@ -299,13 +299,17 @@ def main(argv=None) -> int:
     if args.cmd == "mcp":
         from mcp_server import AurumMCPTools, MCPServerStdio
         bfn = None
+        sfn = None
         try:
             import companion_bridge
             bfn = lambda url: companion_bridge.fetch_via_browser(url, config_dir=cdir)
+            sfn = lambda q, max_chars: companion_bridge.search_via_browser(q, config_dir=cdir, max_results=20)
         except Exception:
             bfn = None
+            sfn = None
         tools = AurumMCPTools(oracle_client=client, build_response_fn=reader.build_response,
-                              sign_priv=client._priv, browser_fetch_fn=bfn, report_observations=True)
+                              sign_priv=client._priv, browser_fetch_fn=bfn, browser_search_fn=sfn,
+                              report_observations=True)
         MCPServerStdio(tools).serve_lines(sys.stdin, sys.stdout)
         return 0
     return 2

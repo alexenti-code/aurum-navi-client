@@ -325,9 +325,9 @@ def classify_http_response(status, text="", headers=None, transport_error="", ch
 def decode_bing_redirect(href, base_url="https://www.bing.com/"):
     """Раскодирует ссылку-переадресацию Bing (/ck/a?...&u=a1...) в настоящий адрес сайта."""
     from urllib.parse import urljoin, urlsplit, parse_qs
-    import base64
+    import base64, html as _html
     try:
-        full = urljoin(base_url, str(href or ""))
+        full = urljoin(base_url, _html.unescape(str(href or "")))
         u = urlsplit(full)
         if u.netloc.lower().endswith("bing.com") and u.path.startswith("/ck/"):
             q = parse_qs(u.query or "")

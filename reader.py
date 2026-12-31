@@ -9,11 +9,12 @@
 """
 from __future__ import annotations
 
+import html as _html
 import re
 import ssl
 import time
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit, quote
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
@@ -140,6 +141,27 @@ def _snippet(text: str, needle: str, radius: int = 60) -> str:
     return re.sub(r"\s+", " ", text[max(0, i - radius):i + len(needle) + radius]).strip()[:240]
 
 
+def _iri_to_uri(url: str) -> str:
+    """Кодирует кириллические и иные не-ASCII символы в пути и параметрах URL в UTF-8 percent-encoding."""
+    try:
+        url.encode("ascii")
+        return url
+    except UnicodeEncodeError:
+        pass
+    sp = urlsplit(url)
+    host = sp.hostname or ""
+    try:
+        host_ascii = host.encode("idna").decode("ascii")
+    except Exception:
+        host_ascii = host
+    netloc = host_ascii
+    if sp.port:
+        netloc += ":" + str(sp.port)
+    path_enc = quote(sp.path.encode("utf-8"), safe="/%:@-._~!$&'()*+,;=")
+    query_enc = quote(sp.query.encode("utf-8"), safe="=&%/?+:@,-._~")
+    return urlunsplit((sp.scheme, netloc, path_enc, query_enc, ""))
+
+
 def _convert_html_to_markdown(html: str, base_url: str) -> str:
     return html_to_markdown(html, base_url)
 
@@ -147,8 +169,13 @@ def _convert_html_to_markdown(html: str, base_url: str) -> str:
 def fetch_measured(url: str, expect: dict | None = None, max_bytes: int = DEFAULT_MAX_BYTES,
                    timeout_s: float = 15.0, http_get=None, channel: str = "curl", preloaded: dict | None = None) -> dict:
     expect = dict(expect or {})
-    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
-        raise ValueError("URL должен начинаться с http:// или https://")
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("Нужен адрес сайта (URL) непустой строкой")
+    url = url.strip()
+    if not url.startswith(("http://", "https://")):
+        if " " in url or "/" == url[0]:
+            raise ValueError("URL должен начинаться с http:// или https:// (либо это имя домена)")
+        url = "https://" + url.lstrip("/")
     raw_host = (urlparse(url).hostname or "").lower().removeprefix("www.")
     try:
         host = normalize_domain_key(raw_host)
@@ -165,7 +192,8 @@ def fetch_measured(url: str, expect: dict | None = None, max_bytes: int = DEFAUL
         body_b = preloaded.get("body")
         if body_b is None:
             body_b = str(preloaded.get("html") or preloaded.get("content") or "").encode("utf-8")
-        body = (body_b.encode("utf-8") if isinstance(body_b, str) else bytes(body_b))[:max_bytes]
+        raw_b = body_b.encode("utf-8") if isinstance(body_b, str) else bytes(body_b)
+        body = raw_b[:max(max_bytes, 300 * 1024) if channel != "curl" else max_bytes]
         final_url = preloaded.get("final_url") or url
         headers = preloaded.get("headers") or {}
         if preloaded.get("latency_ms") is not None:
@@ -180,7 +208,7 @@ def fetch_measured(url: str, expect: dict | None = None, max_bytes: int = DEFAUL
                 final_url = r.get("final_url") or url
                 headers = r.get("headers") or {}
             else:
-                req = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,*/*;q=0.7",
+                req = Request(_iri_to_uri(url), headers={"User-Agent": USER_AGENT, "Accept": "text/html,*/*;q=0.7",
                                             "Accept-Language": "ru-RU,ru;q=0.9", "Accept-Encoding": "identity"})
                 with urlopen(req, timeout=timeout_s) as resp:
                     status = int(resp.status)
@@ -200,12 +228,17 @@ def fetch_measured(url: str, expect: dict | None = None, max_bytes: int = DEFAUL
             transport_error = f"{type(e).__name__} {getattr(e, 'reason', '')} {str(e)[:100]}"
 
     latency_ms = max(1, int((time.monotonic() - t0) * 1000))
-    body = body[:max_bytes]
+    eff_cap = max(max_bytes, 300 * 1024) if channel != "curl" else max_bytes
+    body = body[:eff_cap]
     html = body.decode("utf-8", errors="replace")
     low = html.lower()
 
     cls = classify_http_response(status, html, headers=headers, transport_error=transport_error,
                                  channel=channel, retry_after_s=None)
+    extra_txt_len = len(str(preloaded.get("text") or "").strip()) if (preloaded and isinstance(preloaded, dict)) else 0
+    if extra_txt_len >= 200 and 200 <= status < 400 and not cls["ok"] and (cls["reason_codes"] or [""])[0] in ("js_required", "empty_or_stub"):
+        cls["ok"] = True
+        cls["reason_codes"] = ["session_owner_ok"]
     ok = bool(cls["ok"])
     r_codes = list(cls["reason_codes"])
 
@@ -213,6 +246,9 @@ def fetch_measured(url: str, expect: dict | None = None, max_bytes: int = DEFAUL
                        or ("itemtype" in low and "schema.org" in low)) else 0
 
     content_md = _convert_html_to_markdown(html, final_url).strip() if ok else ""
+    if ok and len(content_md) < 200 and isinstance(preloaded, dict) and preloaded.get("text"):
+        # Запасной путь: чистый видимый текст страницы, снятый браузером после дорисовки скриптов.
+        content_md = str(preloaded["text"]).strip()[:60000]
 
     err_msg = None
     if not ok:
@@ -236,9 +272,11 @@ def fetch_measured(url: str, expect: dict | None = None, max_bytes: int = DEFAUL
             if ok else make_criterion("missing", note=err_msg or "читаемый контент не получен")
         )
     }
+    norm_content = re.sub(r"[\s\u00a0\u202f]+", " ", content_md)
     for k, needle in expect.items():
         needle = str(needle)
-        if ok and needle and needle in content_md:
+        norm_needle = re.sub(r"[\s\u00a0\u202f]+", " ", needle).strip()
+        if ok and norm_needle and norm_needle in norm_content:
             criteria[str(k)[:60]] = make_criterion("verified", value=needle, evidence=_snippet(content_md, needle))
         else:
             criteria[str(k)[:60]] = make_criterion("missing", note="ожидаемая строка не найдена в полученном тексте")
@@ -277,17 +315,47 @@ def fetch_measured(url: str, expect: dict | None = None, max_bytes: int = DEFAUL
     }
 
 
-def search_query(query: str, max_chars: int = 12000, timeout_s: float = 15.0, http_get=None) -> dict:
-    """Поиск кандидатов: сначала проверенный HTML-поиск Bing, при отказе — DuckDuckGo HTML.
+def _decode_ddg(href: str) -> str:
+    from urllib.parse import urlsplit, parse_qs, unquote
+    h = _html.unescape(href or "")
+    if h.startswith("//"):
+        h = "https:" + h
+    try:
+        q = parse_qs(urlsplit(h).query)
+        if "uddg" in q and q["uddg"]:
+            return unquote(q["uddg"][0])
+    except Exception:
+        pass
+    return h
 
-    Измерение поисковой площадки тоже формируется как observation (домен поисковика, HTTP-код, задержка).
+
+def _query_relevance_share(query: str, items: list[tuple[str, str]]) -> float:
+    """Доля результатов, где в заголовке или адресе встречается хотя бы одно значимое слово запроса (>=4 символов)."""
+    words = [w.lower() for w in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{4,}", query or "")]
+    words = [w for w in words if w not in ("цена", "купить", "сайт", "лучш", "Москв".lower())][:6]
+    if not words or not items:
+        return 1.0 if items else 0.0
+    hits = 0
+    for title, link in items:
+        blob = (title + " " + link).lower()
+        if any(w in blob for w in words):
+            hits += 1
+    return hits / max(1, min(len(items), 10))
+
+
+def search_query(query: str, max_chars: int = 12000, timeout_s: float = 15.0, http_get=None) -> dict:
+    """Лёгкий HTTP-поиск с защитой от фальшивой выдачи-заглушки (Bing-обманка отдаёт посторонние ссылки).
+
+    Релевантная выдача проверяется по совпадению слов запроса; нерелевантная страница НЕ выдаётся за успех.
+    Основной канал поиска для пользователя — браузерный мост (см. mcp_server.tool_search).
     """
     from urllib.parse import quote_plus, quote
     engines = [
-        ("bing", f"https://www.bing.com/search?q={quote(query)}&setlang=ru&cc=ru"),
+        ("bing", f"https://www.bing.com/search?q={quote(query)}&mkt=ru-RU&setlang=ru"),
         ("duckduckgo", f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"),
     ]
     last_res = None
+    irrelevant_seen = False
     for eng_name, u in engines:
         t0 = time.monotonic()
         st, b, hdrs = 0, b"", {}
@@ -315,51 +383,78 @@ def search_query(query: str, max_chars: int = 12000, timeout_s: float = 15.0, ht
 
         latency_ms = max(1, int((time.monotonic() - t0) * 1000))
         txt = b.decode("utf-8", errors="replace") if b else ""
-        links: list[str] = []
-        titles: list[str] = []
+        items: list[tuple[str, str]] = []
 
         if eng_name == "bing":
-            for href, title_html in re.findall(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', txt, re.S | re.I):
-                real = decode_bing_redirect(href)
-                title = re.sub(r"<[^>]+>", "", title_html).strip()
-                if real.startswith(("http://", "https://")) and real not in links:
-                    links.append(real)
-                    titles.append(title)
+            blocks = re.findall(r'<li\b[^>]*class\s*=\s*["\'][^"\']*\bb_algo\b[^"\']*["\'][^>]*>(.*?)</li>', txt, re.S | re.I)
+            for blk in blocks:
+                m = re.search(r'<h2\b[^>]*>\s*<a\b[^>]*href\s*=\s*["\']([^"\']+)["\'][^>]*>(.*?)</a>', blk, re.S | re.I)
+                if not m:
+                    continue
+                real = decode_bing_redirect(m.group(1))
+                title = _html.unescape(re.sub(r"<[^>]+>", "", m.group(2))).strip()
+                if real.startswith(("http://", "https://")) and not any(x in real.lower() for x in ("bing.com", "microsoft.com")):
+                    items.append((title, real))
+                if len(items) >= 15:
+                    break
         else:
             for href in re.findall(r'class="result__a"[^>]*href="([^"]+)"', txt):
-                if href.startswith("//"):
-                    href = "https:" + href
-                if href.startswith("http") and href not in links:
-                    links.append(href)
-                    titles.append("")
+                href = _decode_ddg(href)
+                if href.startswith("http") and "duckduckgo.com" not in href.lower():
+                    items.append(("", href))
+                if len(items) >= 15:
+                    break
 
+        share = _query_relevance_share(query, items)
+        serp_ok = (st == 200 and len(items) >= 3 and share >= 0.2)
         cls = classify_http_response(st, txt, headers=hdrs, transport_error=terr, channel="curl")
         search_host = "bing.com" if eng_name == "bing" else "duckduckgo.com"
-        r_codes = list(cls["reason_codes"])
-        if st == 200 and not cls["ok"] and len(links) < 3:
+
+        if serp_ok:
+            r_codes = ["curl_ok"]
+        elif st == 200 and items and share < 0.2:
+            r_codes = ["search_irrelevant_serp"]
+            irrelevant_seen = True
+        elif st == 200 and not items:
             r_codes = ["empty_or_stub"]
+        else:
+            r_codes = [c for c in cls["reason_codes"] if c != "curl_ok"] or [f"search_http_{st}"]
+
         obs = {
-            "domain": search_host, "channel": "curl", "ok": bool(cls["ok"] or len(links) >= 3),
+            "domain": search_host, "channel": "curl", "ok": bool(serp_ok),
             "http_status": st, "latency_ms": latency_ms, "bytes_read": len(b),
             "has_schema_org": 0, "reason_codes": r_codes,
         }
-        ok = len(links) >= 3
-        content = "\n".join(links)[:max_chars] if ok else ""
+        links = [link for _, link in items] if serp_ok else []
+        titles = [t for t, _ in items] if serp_ok else []
+        lines = []
+        if serp_ok:
+            for i, link in enumerate(links):
+                t = titles[i] if i < len(titles) and titles[i] else link
+                lines.append(f"{t}\n{link}")
+        content = "\n\n".join(lines)[:max_chars]
         passport = make_passport(
             source_url=u,
-            criteria={"search_links_found": make_criterion("verified" if ok else "missing", value=len(links) if ok else None)},
+            criteria={"search_links_found": make_criterion("verified" if serp_ok else "missing", value=len(links) if serp_ok else None)},
             collector="aurum-navi-client", extra_facts={"http_status": st, "search_engine": eng_name},
         )
+        err_code = None
+        if not serp_ok:
+            err_code = "search_irrelevant_serp" if (st == 200 and items and share < 0.2) else f"search_http_{st}"
         last_res = {
-            "ok": ok, "content": content, "links": links, "search_engine": eng_name,
+            "ok": serp_ok, "content": content, "links": links, "titles": titles, "search_engine": eng_name,
             "passport": passport,
-            "error": None if ok else {"code": f"search_{eng_name}_failed", "message": f"HTTP {st}, ссылок {len(links)}"},
-            "next_step": None if ok else {"action": "try_browser_search", "detail": "Поисковая выдача не получена простым запросом; поискать в браузере."},
+            "error": None if serp_ok else {"code": err_code, "message": f"Поиск {eng_name}: HTTP {st}, релевантных ссылок {len(links)}"},
+            "next_step": None if serp_ok else {"action": "use_browser_search_or_known_domain",
+                        "detail": "Поисковик отбил автоматический запрос или вернул нерелевантную выдачу. Включите мост браузера для поиска в вашем браузере или откройте известный домен напрямую через aurum_fetch."},
             "observation": obs,
         }
-        if ok:
+        if serp_ok:
             return last_res
-    return last_res or {"ok": False, "content": "", "passport": None, "error": {"code": "search_unreachable", "message": "поиск недоступен"}, "next_step": None}
+    if last_res and irrelevant_seen and not last_res.get("ok"):
+        last_res["observation"]["reason_codes"] = ["search_irrelevant_serp"]
+        last_res["error"] = {"code": "search_irrelevant_serp", "message": "Поисковик отдал нерелевантную выдачу-заглушку (ссылки не по теме запроса). Открытие таких ссылок отклонено."}
+    return last_res or {"ok": False, "content": "", "links": [], "passport": None, "error": {"code": "search_unreachable", "message": "поиск недоступен"}, "next_step": None}
 
 
 def build_response(mode: str, query: str, expect: dict | None = None, need: str = "", max_chars: int = 12000,

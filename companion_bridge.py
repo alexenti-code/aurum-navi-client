@@ -127,7 +127,7 @@ class NativeBridgeHost:
         t = msg.get("type")
         if t in ("hello", "ping"):
             self.send_native({"type": "ping", "ts": time.time()})
-        elif t == "job_result" and isinstance(msg.get("job_id"), str):
+        elif t in ("job_result", "search_result") and isinstance(msg.get("job_id"), str):
             with self.cond:
                 entry = self.pending.get(msg["job_id"])
                 if entry is not None:
@@ -157,11 +157,30 @@ class NativeBridgeHost:
                 "ok": bool(r.get("ok", True)) and int(r.get("status") or 0) > 0,
                 "status": int(r.get("status") or 0),
                 "final_url": r.get("final_url") or url,
-                "html": html, "body": html,
+                "html": html, "body": html, "text": r.get("text") or "",
                 "latency_ms": max(1, int(r.get("latency_ms") or 1)),
                 "headers": r.get("headers") or {},
                 "transport_error": str(r.get("transport_error") or ""),
             }
+        finally:
+            with self.cond:
+                self.pending.pop(job_id, None)
+
+    def search_via_extension(self, query: str, max_results: int = 20, timeout_s: float = 30.0) -> dict:
+        if not self.is_bridge_alive():
+            return {"items": [], "transport_error": "browser_bridge_offline"}
+        job_id = uuid.uuid4().hex
+        entry = {"event": threading.Event(), "result": None}
+        with self.cond:
+            self.pending[job_id] = entry
+        try:
+            if not self.send_native({"type": "search_web", "job_id": job_id, "query": query, "max_results": max_results}):
+                return {"items": [], "transport_error": "browser_bridge_offline"}
+            if not entry["event"].wait(timeout_s):
+                return {"items": [], "transport_error": "timeout"}
+            r = entry["result"] or {}
+            items = r.get("items") if isinstance(r.get("items"), list) else []
+            return {"items": items[:max_results], "engine": r.get("engine") or ""}
         finally:
             with self.cond:
                 self.pending.pop(job_id, None)
@@ -180,11 +199,19 @@ class NativeBridgeHost:
                 req = json.loads(line.decode("utf-8"))
             except ValueError:
                 req = {}
-            url = str(req.get("url") or "")
-            if not url.startswith(("http://", "https://")):
-                out = {"ok": False, "status": 0, "transport_error": "bad_url", "html": ""}
+            kind = str(req.get("kind") or "fetch")
+            if kind == "search":
+                q = str(req.get("query") or "")
+                if not q.strip():
+                    out = {"items": [], "transport_error": "empty_query"}
+                else:
+                    out = self.search_via_extension(q, max_results=int(req.get("max_results") or 20), timeout_s=float(req.get("timeout_s") or 30.0))
             else:
-                out = self.fetch_via_extension(url, timeout_s=float(req.get("timeout_s") or 25.0))
+                url = str(req.get("url") or "")
+                if not url.startswith(("http://", "https://")):
+                    out = {"ok": False, "status": 0, "transport_error": "bad_url", "html": ""}
+                else:
+                    out = self.fetch_via_extension(url, timeout_s=float(req.get("timeout_s") or 25.0))
             payload = (json.dumps(out, ensure_ascii=False) + "\n").encode("utf-8")
             conn.sendall(payload)
         except Exception:
@@ -291,12 +318,11 @@ def fetch_via_browser(url: str, config_dir: str | None = None, timeout_s: float 
                 s.connect(sock_path)
                 connected = True
                 break
-            except (ConnectionRefusedError, BlockingIOError, InterruptedError):
+            except OSError:
                 time.sleep(0.05)
         if not connected:
             return {"ok": False, "status": 0, "transport_error": "bridge_unreachable_connect", "html": ""}
         s.sendall((json.dumps({"url": url, "timeout_s": timeout_s}, ensure_ascii=False) + "\n").encode("utf-8"))
-        s.shutdown(socket.SHUT_WR)
         chunks = bytearray()
         while len(chunks) < 12 * 1024 * 1024:
             part = s.recv(65536)
@@ -310,6 +336,47 @@ def fetch_via_browser(url: str, config_dir: str | None = None, timeout_s: float 
         return obj if isinstance(obj, dict) else {"ok": False, "status": 0, "transport_error": "bridge_bad_reply", "html": ""}
     except Exception as e:
         return {"ok": False, "status": 0, "transport_error": "bridge_unreachable_" + type(e).__name__, "html": ""}
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def search_via_browser(query: str, config_dir: str | None = None, max_results: int = 20, timeout_s: float = 30.0) -> dict:
+    """Поиск через браузер пользователя по мосту (возвращает {items: [{title,url}]}). При выключенном мосте — пустой список."""
+    cdir = os.path.abspath(os.path.expanduser(config_dir or default_config_dir()))
+    try:
+        sock_path = resolve_socket_path(cdir)
+    except Exception:
+        return {"items": []}
+    if not os.path.exists(sock_path):
+        return {"items": []}
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(timeout_s + 5.0)
+        connected = False
+        for _ in range(4):
+            try:
+                s.connect(sock_path)
+                connected = True
+                break
+            except OSError:
+                time.sleep(0.05)
+        if not connected:
+            return {"items": []}
+        s.sendall((json.dumps({"kind": "search", "query": query, "max_results": max_results, "timeout_s": timeout_s}, ensure_ascii=False) + "\n").encode("utf-8"))
+        chunks = bytearray()
+        while len(chunks) < 4 * 1024 * 1024:
+            part = s.recv(65536)
+            if not part:
+                break
+            chunks.extend(part)
+        line = bytes(chunks).splitlines()[0] if chunks else b""
+        obj = json.loads(line.decode("utf-8")) if line else {}
+        return obj if isinstance(obj, dict) and isinstance(obj.get("items"), list) else {"items": []}
+    except Exception:
+        return {"items": []}
     finally:
         try:
             s.close()
@@ -351,6 +418,7 @@ def install_native_host(prefix: str, config_dir: str, home_dir: str | None = Non
         "Library/Application Support/Yandex/YandexBrowser/NativeMessagingHosts",
         "Library/Application Support/Chromium/NativeMessagingHosts",
         ".config/google-chrome/NativeMessagingHosts",
+        ".config/chromium/NativeMessagingHosts",
         ".config/yandex-browser/NativeMessagingHosts",
     ]
     written = []
