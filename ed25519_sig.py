@@ -18,12 +18,37 @@ import binascii
 import hashlib
 import json
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
-from cryptography.hazmat.primitives.serialization import (
-    Encoding, PrivateFormat, PublicFormat, NoEncryption,
-    load_ssh_private_key, load_ssh_public_key,
-)
+try:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding, PrivateFormat, PublicFormat, NoEncryption,
+        load_ssh_private_key, load_ssh_public_key,
+    )
+    HAS_CRYPTOGRAPHY = True
+except ImportError:
+    # Запасной путь для чистого Python 3.9+ на Mac пользователя — без pip и Homebrew.
+    import ed25519_pure as pure
+    InvalidSignature = ValueError
+    HAS_CRYPTOGRAPHY = False
+    Ed25519PrivateKey = pure.PurePrivateKey
+    Ed25519PublicKey = pure.PurePublicKey
+
+    class Encoding:
+        OpenSSH = "openssh"
+        PEM = "PEM"
+        Raw = "Raw"
+
+    class PrivateFormat:
+        OpenSSH = "OpenSSH"
+        Raw = "Raw"
+
+    class PublicFormat:
+        OpenSSH = "OpenSSH"
+        Raw = "Raw"
+
+    class NoEncryption:
+        pass
 
 _PREFIX = b"AURUM-ED25519-V1\x00"
 
@@ -38,34 +63,49 @@ def domain_message(data: bytes, namespace: str) -> bytes:
     return _PREFIX + namespace.encode("ascii") + b"\x00" + data
 
 
-def load_private_key_pem(pem_bytes: bytes) -> Ed25519PrivateKey:
+def load_private_key_pem(pem_bytes: bytes):
+    if not HAS_CRYPTOGRAPHY:
+        return pure.load_openssh_private_pem(pem_bytes)
     key = load_ssh_private_key(pem_bytes, password=None)
     if not isinstance(key, Ed25519PrivateKey):
         raise ValueError("ожидается приватный ключ Ed25519")
     return key
 
 
-def load_public_key_openssh(openssh_pub: str) -> Ed25519PublicKey:
+def load_public_key_openssh(openssh_pub: str):
     parts = (openssh_pub or "").strip().split()
     if len(parts) < 2 or parts[0] != "ssh-ed25519":
         raise ValueError("ожидается открытый ключ формата ssh-ed25519")
+    if not HAS_CRYPTOGRAPHY:
+        blob = public_key_blob(openssh_pub)
+        if len(blob) != 51 or blob[4:15] != b"ssh-ed25519" or blob[15:19] != b"\x00\x00\x00\x20":
+            raise ValueError("неверная структура ssh-ed25519 ключа")
+        return pure.PurePublicKey(blob[19:51])
     key = load_ssh_public_key((parts[0] + " " + parts[1]).encode("ascii"))
     if not isinstance(key, Ed25519PublicKey):
         raise ValueError("ожидается ключ Ed25519")
     return key
 
 
-def private_key_from_raw(raw32: bytes) -> Ed25519PrivateKey:
+def generate_private_key():
+    return Ed25519PrivateKey.generate()
+
+
+def private_key_from_raw(raw32: bytes):
     if len(raw32) != 32:
         raise ValueError("приватный ключ Ed25519 должен быть 32 байта")
+    if not HAS_CRYPTOGRAPHY:
+        return pure.PurePrivateKey(raw32)
     return Ed25519PrivateKey.from_private_bytes(raw32)
 
 
-def public_key_openssh_text(pub: Ed25519PublicKey) -> str:
+def public_key_openssh_text(pub) -> str:
     return pub.public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH).decode("ascii")
 
 
-def private_key_openssh_pem(priv: Ed25519PrivateKey) -> bytes:
+def private_key_openssh_pem(priv) -> bytes:
+    if not HAS_CRYPTOGRAPHY:
+        return priv.private_bytes()
     return priv.private_bytes(Encoding.PEM, PrivateFormat.OpenSSH, NoEncryption())
 
 
@@ -97,7 +137,7 @@ def verify_detached(pub, signature: bytes, data: bytes, namespace: str) -> bool:
         pub_key = pub if isinstance(pub, Ed25519PublicKey) else load_public_key_openssh(str(pub))
         pub_key.verify(bytes(signature), domain_message(data, namespace))
         return True
-    except (InvalidSignature, ValueError, TypeError, KeyError):
+    except Exception:
         return False
 
 

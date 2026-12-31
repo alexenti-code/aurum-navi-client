@@ -111,8 +111,10 @@ def default_build_response(mode: str, query: str, **kwargs):
 
 class AurumMCPTools:
     def __init__(self, oracle_client=None, build_response_fn=None, sign_priv=None,
-                 domain_normalizer=None):
+                 domain_normalizer=None, browser_fetch_fn=None, report_observations: bool = True):
         self.oracle = oracle_client
+        self.browser_fetch_fn = browser_fetch_fn
+        self.report_observations = bool(report_observations)
         self._build_response = build_response_fn or default_build_response
         # Ключ подписи паспорта факта: переданный явно или ключ устройства клиента оракула.
         self.sign_priv = sign_priv or getattr(oracle_client, "_priv", None)
@@ -154,13 +156,45 @@ class AurumMCPTools:
         res = self.oracle.verdicts(uniq, purpose)
         return res
 
+    def _report_observation(self, obs) -> dict:
+        """Отправляет одно обезличенное измерение на сервер (домен/канал/HTTP/время/объём/коды, без URL-путей)."""
+        summary = {"sent": False, "domain": None, "channel": None, "http_status": None, "ok": None, "reason_codes": []}
+        if not self.report_observations or self.oracle is None or not isinstance(obs, dict):
+            summary["note"] = "отправка измерений выключена или клиент сервера не задан"
+            return summary
+        try:
+            obs_in = {
+                "domain": self._norm(str(obs.get("domain") or "")),
+                "channel": str(obs.get("channel") or "curl"),
+                "ok": bool(obs.get("ok")),
+                "http_status": int(obs.get("http_status") or 0),
+                "latency_ms": max(0, min(300000, int(obs.get("latency_ms") or 0))),
+                "bytes_read": max(0, int(obs.get("bytes_read") or 0)),
+                "has_schema_org": 1 if obs.get("has_schema_org") else 0,
+                "reason_codes": [str(c)[:40] for c in (obs.get("reason_codes") or []) if isinstance(c, str)][:8],
+            }
+            summary.update({
+                "domain": obs_in["domain"], "channel": obs_in["channel"],
+                "http_status": obs_in["http_status"], "ok": obs_in["ok"], "reason_codes": obs_in["reason_codes"],
+            })
+            if not hasattr(self.oracle, "post_signed"):
+                summary["note"] = "клиент сервера не поддерживает подписанную отправку"
+                return summary
+            code, resp = self.oracle.post_signed("/v1/observation", {"observations": [obs_in]})
+            summary["sent"] = (code == 200 and bool(resp.get("ok")))
+            if not summary["sent"]:
+                summary["http_reply_code"] = code
+        except Exception as e:
+            summary["note"] = f"отправка не удалась ({type(e).__name__}) — работа агента не остановлена"
+        return summary
+
     def tool_fetch(self, url, expect: dict, max_chars: int) -> dict:
         if not isinstance(url, str) or not url.startswith(("http://", "https://")):
             raise ValueError("url должен начинаться с http:// или https://")
         max_chars = max(200, min(int(max_chars), 200000))
         host = urlparse(url).hostname or ""
+        vr_channel = None
 
-        # Если оракул доступен, предварительно проверяем домен на регуляторный запрет (РКН).
         if self.oracle is not None and host:
             try:
                 vr = self.oracle.verdicts([self._norm(host)], "fetch")
@@ -173,11 +207,36 @@ class AurumMCPTools:
                                 "next_step": {"action": "skip_source_and_choose_lawful_alternative",
                                               "detail": "Не обходить ограничение; выбрать другой законный источник из выдачи оракула."},
                             }
+                        if item.get("domain") == self._norm(host):
+                            acc = item.get("access") or {}
+                            vr_channel = acc.get("channel") or vr_channel
             except Exception:
-                # При временной недоступности сервера оракула локальное чтение продолжается штатно.
                 pass
 
         resp = self._build_response("fetch", url, expect=dict(expect or {}), max_chars=max_chars)
+        observations = []
+        if isinstance(resp.get("observation"), dict):
+            observations.append(resp["observation"])
+
+        # Автоматический второй канал: если сервер рекомендует личный браузер или простой запрос упёрся в защиту,
+        # а мост к расширению браузера доступен — читаем в сессии пользователя и измеряем честный результат этого канала.
+        need_session = (vr_channel == "session_owner") or (not resp.get("ok") and resp.get("suggested_channel") == "session_owner")
+        if need_session and self.browser_fetch_fn is not None:
+            try:
+                pre = self.browser_fetch_fn(url)
+                if isinstance(pre, dict) and (pre.get("html") or pre.get("body") or pre.get("status")):
+                    resp2 = self._build_response("fetch", url, expect=dict(expect or {}), max_chars=max_chars,
+                                                 channel="session_owner", preloaded=pre)
+                    if isinstance(resp2, dict) and isinstance(resp2.get("observation"), dict):
+                        observations.append(resp2["observation"])
+                    if isinstance(resp2, dict) and (resp2.get("ok") or not resp.get("ok")):
+                        resp = resp2
+            except Exception:
+                pass
+
+        used_channel = (resp.get("facts") or {}).get("channel") or (observations[-1]["channel"] if observations else None)
+        reports = [self._report_observation(o) for o in observations[:3]]
+
         passport = resp.get("passport")
         pass_sig = None
         if passport is not None and self.sign_priv is not None:
@@ -189,6 +248,8 @@ class AurumMCPTools:
         return {
             "ok": bool(resp.get("ok")),
             "url": url,
+            "used_channel": used_channel,
+            "suggested_channel": resp.get("suggested_channel"),
             "content": resp.get("content") or "",
             "passport_sha256": resp.get("passport_sha256"),
             "fact_passport": passport,
@@ -196,6 +257,11 @@ class AurumMCPTools:
             "facts": resp.get("facts"),
             "error": resp.get("error"),
             "next_step": resp.get("next_step"),
+            "observation_report": {
+                "sent_count": sum(1 for r in reports if r.get("sent")),
+                "sent_details": reports,
+                "what_it_means": "На сервер отправлены только домен, способ чтения, код HTTP, время, объём и короткие коды исхода — без адресов страниц и поисковых фраз.",
+            },
         }
 
     def tool_search(self, query: str, need: str = "", max_chars: int = 12000) -> dict:
@@ -203,7 +269,9 @@ class AurumMCPTools:
             raise ValueError("query не должен быть пустым")
         max_chars = max(200, min(int(max_chars), 200000))
         raw = self._build_response("search", query, need=need, max_chars=max_chars)
-        content = raw.get("content") or ""
+        sr_report = self._report_observation(raw.get("observation")) if isinstance(raw.get("observation"), dict) else None
+        links_list = raw.get("links") if isinstance(raw.get("links"), list) else None
+        content = "\n".join(links_list) if links_list else (raw.get("content") or "")
         urls = extract_candidate_urls(content)
 
         # Домены в порядке их первого появления в выдаче.
@@ -263,6 +331,7 @@ class AurumMCPTools:
             "content": "\n".join(lines),
             "candidates": ranked,
             "filtered_out": skipped,
+            "search_source_report": sr_report,
             "oracle_verified": bool(self.oracle is not None and verdict_map),
         }
 

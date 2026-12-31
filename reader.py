@@ -18,8 +18,10 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
 from fact_passport import make_criterion, make_passport, passport_digest, snapshot_hash
+from compact_signal import classify_http_response, decode_bing_redirect, normalize_domain_key
 
-USER_AGENT = "AurumNaviClient/0.1 (+https://aurumnavi.ru/)"
+USER_AGENT = "AurumNaviClient/0.2 (+https://aurumnavi.ru/)"
+SEARCH_USER_AGENT = "curl/8.0"
 DEFAULT_MAX_BYTES = 150 * 1024
 
 WAF_TOKENS = ("just a moment", "checking your browser", "cf-chl-", "access to this page has been denied")
@@ -138,55 +140,95 @@ def _snippet(text: str, needle: str, radius: int = 60) -> str:
     return re.sub(r"\s+", " ", text[max(0, i - radius):i + len(needle) + radius]).strip()[:240]
 
 
+def _convert_html_to_markdown(html: str, base_url: str) -> str:
+    return html_to_markdown(html, base_url)
+
+
 def fetch_measured(url: str, expect: dict | None = None, max_bytes: int = DEFAULT_MAX_BYTES,
-                   timeout_s: float = 15.0, http_get=None) -> dict:
+                   timeout_s: float = 15.0, http_get=None, channel: str = "curl", preloaded: dict | None = None) -> dict:
     expect = dict(expect or {})
     if not isinstance(url, str) or not url.startswith(("http://", "https://")):
         raise ValueError("URL должен начинаться с http:// или https://")
-    host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+    raw_host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+    try:
+        host = normalize_domain_key(raw_host)
+    except ValueError:
+        host = raw_host
     t0 = time.monotonic()
     status, body, final_url = 0, b"", url
-    err_code = err_msg = None
+    headers: dict = {}
+    transport_error = ""
 
-    try:
-        if http_get is not None:
-            r = http_get(url, timeout_s, max_bytes, USER_AGENT)
-            status = int(r.get("status") or 0)
-            body = (r.get("body") or b"")[:max_bytes]
-            final_url = r.get("final_url") or url
-        else:
-            req = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,*/*;q=0.7",
-                                        "Accept-Encoding": "identity"})
-            with urlopen(req, timeout=timeout_s) as resp:
-                status = int(resp.status)
-                final_url = resp.geturl() or url
-                body = resp.read(max_bytes + 1)[:max_bytes]
-    except HTTPError as e:
-        status = int(e.code)
+    if preloaded is not None:
+        # Тело уже получено нашим мостом браузера пользователя — здесь только классифицируем и форматируем.
+        status = int(preloaded.get("status") or preloaded.get("http_status") or 0)
+        body_b = preloaded.get("body")
+        if body_b is None:
+            body_b = str(preloaded.get("html") or preloaded.get("content") or "").encode("utf-8")
+        body = (body_b.encode("utf-8") if isinstance(body_b, str) else bytes(body_b))[:max_bytes]
+        final_url = preloaded.get("final_url") or url
+        headers = preloaded.get("headers") or {}
+        if preloaded.get("latency_ms") is not None:
+            t0 = time.monotonic() - max(1, int(preloaded["latency_ms"])) / 1000.0
+        transport_error = str(preloaded.get("transport_error") or "")
+    else:
         try:
-            body = e.read(min(max_bytes, 65536))
-        finally:
-            e.close()
-        err_code, err_msg = f"http_{status}", f"HTTP {status}"
-    except (URLError, TimeoutError, ssl.SSLError, OSError) as e:
-        status = 0
-        err_code, err_msg = "network_error", f"Ошибка сети или TLS ({type(e).__name__})"
+            if http_get is not None:
+                r = http_get(url, timeout_s, max_bytes, USER_AGENT)
+                status = int(r.get("status") or 0)
+                body = (r.get("body") or b"")[:max_bytes]
+                final_url = r.get("final_url") or url
+                headers = r.get("headers") or {}
+            else:
+                req = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,*/*;q=0.7",
+                                            "Accept-Language": "ru-RU,ru;q=0.9", "Accept-Encoding": "identity"})
+                with urlopen(req, timeout=timeout_s) as resp:
+                    status = int(resp.status)
+                    final_url = resp.geturl() or url
+                    headers = {k.lower(): v for k, v in (resp.headers or {}).items()}
+                    body = resp.read(max_bytes + 1)[:max_bytes]
+        except HTTPError as e:
+            status = int(e.code)
+            try:
+                body = e.read(min(max_bytes, 65536))
+            finally:
+                e.close()
+            headers = {k.lower(): v for k, v in (e.headers or {}).items()} if e.headers else {}
+        except Exception as e:
+            status = 0
+            # Строка ошибки используется только в памяти для категории (timeout/dns/tls/network), в журнал не уходит.
+            transport_error = f"{type(e).__name__} {getattr(e, 'reason', '')} {str(e)[:100]}"
 
     latency_ms = max(1, int((time.monotonic() - t0) * 1000))
     body = body[:max_bytes]
     html = body.decode("utf-8", errors="replace")
     low = html.lower()
-    waf = any(w in low for w in WAF_TOKENS)
-    captcha = any(c in low for c in CAPTCHA_TOKENS)
-    has_schema = 1 if ("schema.org" in low or "application/ld+json" in low) else 0
 
-    if not err_code and waf:
-        err_code, err_msg = "waf_block", "Страница защиты от ботов"
-    elif not err_code and captcha:
-        err_code, err_msg = "captcha", "Требуется капча"
+    cls = classify_http_response(status, html, headers=headers, transport_error=transport_error,
+                                 channel=channel, retry_after_s=None)
+    ok = bool(cls["ok"])
+    r_codes = list(cls["reason_codes"])
 
-    content_md = html_to_markdown(html, final_url) if body else ""
-    ok = bool(200 <= status < 400 and not err_code and len(content_md) >= 20)
+    has_schema = 1 if (("schema.org" in low and ("application/ld+json" in low or '"@context"' in low))
+                       or ("itemtype" in low and "schema.org" in low)) else 0
+
+    content_md = _convert_html_to_markdown(html, final_url).strip() if ok else ""
+
+    err_msg = None
+    if not ok:
+        err_map = {
+            "waf_block": "Сайт показал защиту от автоматических программ (WAF)",
+            "http_403": "Сайт ответил «доступ запрещён» (HTTP 403)",
+            "captcha": "Сайт потребовал проверку «вы не робот»",
+            "login_redirect": "Страница требует входа в аккаунт владельца",
+            "http_429": "Сайт просит снизить частоту запросов (HTTP 429)",
+            "timeout": "Время ожидания ответа от сайта истекло",
+            "dns_error": "Не удалось найти сетевой адрес сайта (ошибка DNS)",
+            "tls_error": "Ошибка проверки защищённого соединения сайта",
+            "geo_block": "Сайт недоступен из текущего региона",
+        }
+        code0 = r_codes[0] if r_codes else "http_error"
+        err_msg = err_map.get(code0, f"Страница не дала читаемого текста этим способом ({code0}, HTTP {status})")
 
     criteria = {
         "page_readable": (
@@ -203,33 +245,23 @@ def fetch_measured(url: str, expect: dict | None = None, max_bytes: int = DEFAUL
 
     passport = make_passport(
         source_url=url, criteria=criteria, collector="aurum-navi-client",
-        method_version="client-0.1-curl", snapshot_sha256=snapshot_hash(body),
-        extra_facts={"http_status": status, "latency_ms": latency_ms, "channel": "curl"},
+        method_version=f"client-0.2-{cls['channel']}", snapshot_sha256=snapshot_hash(body),
+        extra_facts={"http_status": status, "latency_ms": latency_ms, "channel": cls["channel"]},
     )
-
-    r_codes = []
-    if err_code == "waf_block":
-        r_codes.append("waf_block")
-    elif err_code == "captcha":
-        r_codes.append("captcha")
-    elif status in (403, 429):
-        r_codes.append(f"http_{status}")
-    elif ok:
-        r_codes.append("curl_ok")
-    else:
-        r_codes.append("http_error")
-
-    # Канал в наблюдении — тот, которым реально делали измерение (здесь curl).
     observation = {
-        "domain": host, "channel": "curl", "ok": ok, "http_status": status,
+        "domain": host, "channel": cls["channel"], "ok": bool(ok), "http_status": status,
         "latency_ms": latency_ms, "bytes_read": len(body), "has_schema_org": has_schema,
         "reason_codes": r_codes,
     }
 
     next_step = None
     if not ok:
-        if err_code in ("waf_block", "captcha") or status in (403, 429):
-            next_step = {"action": "try_browser_channel", "detail": "Открыть страницу через легитимный локальный браузер (без обхода капчи автоматически) или выбрать другой источник."}
+        if cls["suggested_channel"] == "session_owner":
+            next_step = {"action": "try_session_owner",
+                         "detail": "Открыть страницу в личном браузере владельца (наш мост-расширение или вручную) или выбрать другой источник; капчу не обходить автоматически."}
+        elif cls["suggested_channel"] in ("browser_local", "engine_b"):
+            next_step = {"action": "try_browser_channel",
+                         "detail": "Попробовать чтение через браузер или движок страниц (без обхода защит) либо другой источник."}
         else:
             next_step = {"action": "try_alternative_source", "detail": err_msg or "Страница недоступна этой ступенью."}
 
@@ -237,49 +269,105 @@ def fetch_measured(url: str, expect: dict | None = None, max_bytes: int = DEFAUL
         "ok": ok, "content": content_md if ok else "",
         "passport": passport, "passport_sha256": passport_digest(passport),
         "facts": {"http_status": status, "latency_ms": latency_ms, "bytes": len(body), "has_schema_org": bool(has_schema)},
-        "error": ({"code": err_code or "http_error", "message": err_msg} if not ok else None),
+        "error": ({"code": (r_codes[0] if r_codes else "http_error"), "message": err_msg} if not ok else None),
+        "suggested_channel": cls["suggested_channel"],
+        "min_interval_ms": cls["min_interval_ms"],
         "next_step": next_step,
         "observation": observation,
     }
 
 
 def search_query(query: str, max_chars: int = 12000, timeout_s: float = 15.0, http_get=None) -> dict:
-    """Один поисковый запрос к открытому HTML-интерфейсу DuckDuckGo (при блокировке — честный отказ)."""
-    from urllib.parse import quote_plus
-    u = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
-    try:
-        if http_get is not None:
-            r = http_get(u, timeout_s, DEFAULT_MAX_BYTES, USER_AGENT)
-            st, b = int(r.get("status") or 0), (r.get("body") or b"")
+    """Поиск кандидатов: сначала проверенный HTML-поиск Bing, при отказе — DuckDuckGo HTML.
+
+    Измерение поисковой площадки тоже формируется как observation (домен поисковика, HTTP-код, задержка).
+    """
+    from urllib.parse import quote_plus, quote
+    engines = [
+        ("bing", f"https://www.bing.com/search?q={quote(query)}&setlang=ru&cc=ru"),
+        ("duckduckgo", f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"),
+    ]
+    last_res = None
+    for eng_name, u in engines:
+        t0 = time.monotonic()
+        st, b, hdrs = 0, b"", {}
+        terr = ""
+        try:
+            if http_get is not None:
+                r = http_get(u, timeout_s, DEFAULT_MAX_BYTES, SEARCH_USER_AGENT)
+                st, b = int(r.get("status") or 0), (r.get("body") or b"")
+                hdrs = r.get("headers") or {}
+            else:
+                req = Request(u, headers={"User-Agent": SEARCH_USER_AGENT, "Accept-Encoding": "identity",
+                                          "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8"})
+                with urlopen(req, timeout=timeout_s) as resp:
+                    st, b = int(resp.status), resp.read(DEFAULT_MAX_BYTES)
+                    hdrs = {k.lower(): v for k, v in (resp.headers or {}).items()}
+        except HTTPError as e:
+            st = int(e.code)
+            try:
+                b = e.read(65536)
+            finally:
+                e.close()
+        except Exception as e:
+            st = 0
+            terr = f"{type(e).__name__} {getattr(e, 'reason', '')} {str(e)[:80]}"
+
+        latency_ms = max(1, int((time.monotonic() - t0) * 1000))
+        txt = b.decode("utf-8", errors="replace") if b else ""
+        links: list[str] = []
+        titles: list[str] = []
+
+        if eng_name == "bing":
+            for href, title_html in re.findall(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', txt, re.S | re.I):
+                real = decode_bing_redirect(href)
+                title = re.sub(r"<[^>]+>", "", title_html).strip()
+                if real.startswith(("http://", "https://")) and real not in links:
+                    links.append(real)
+                    titles.append(title)
         else:
-            req = Request(u, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"})
-            with urlopen(req, timeout=timeout_s) as resp:
-                st, b = int(resp.status), resp.read(DEFAULT_MAX_BYTES)
-    except Exception as e:
-        return {"ok": False, "content": "", "passport": None, "error": {"code": "search_unreachable", "message": type(e).__name__}, "next_step": None}
-    txt = b.decode("utf-8", errors="replace") if st == 200 else ""
-    links = []
-    for l in re.findall(r'class="result__a"[^>]*href="([^"]+)"', txt):
-        if l.startswith("//"):
-            l = "https:" + l
-        if l.startswith("http") and l not in links:
-            links.append(l)
-    ok = len(links) >= 3
-    passport = make_passport(
-        source_url=u,
-        criteria={"search_links_found": make_criterion("verified" if ok else "missing", value=len(links) if ok else None)},
-        collector="aurum-navi-client", extra_facts={"http_status": st},
-    )
-    return {"ok": ok, "content": "\n".join(links)[:max_chars] if ok else "", "passport": passport,
-            "error": None if ok else {"code": "search_blocked_or_empty", "message": f"HTTP {st}, ссылок {len(links)}"}, "next_step": None}
+            for href in re.findall(r'class="result__a"[^>]*href="([^"]+)"', txt):
+                if href.startswith("//"):
+                    href = "https:" + href
+                if href.startswith("http") and href not in links:
+                    links.append(href)
+                    titles.append("")
+
+        cls = classify_http_response(st, txt, headers=hdrs, transport_error=terr, channel="curl")
+        search_host = "bing.com" if eng_name == "bing" else "duckduckgo.com"
+        r_codes = list(cls["reason_codes"])
+        if st == 200 and not cls["ok"] and len(links) < 3:
+            r_codes = ["empty_or_stub"]
+        obs = {
+            "domain": search_host, "channel": "curl", "ok": bool(cls["ok"] or len(links) >= 3),
+            "http_status": st, "latency_ms": latency_ms, "bytes_read": len(b),
+            "has_schema_org": 0, "reason_codes": r_codes,
+        }
+        ok = len(links) >= 3
+        content = "\n".join(links)[:max_chars] if ok else ""
+        passport = make_passport(
+            source_url=u,
+            criteria={"search_links_found": make_criterion("verified" if ok else "missing", value=len(links) if ok else None)},
+            collector="aurum-navi-client", extra_facts={"http_status": st, "search_engine": eng_name},
+        )
+        last_res = {
+            "ok": ok, "content": content, "links": links, "search_engine": eng_name,
+            "passport": passport,
+            "error": None if ok else {"code": f"search_{eng_name}_failed", "message": f"HTTP {st}, ссылок {len(links)}"},
+            "next_step": None if ok else {"action": "try_browser_search", "detail": "Поисковая выдача не получена простым запросом; поискать в браузере."},
+            "observation": obs,
+        }
+        if ok:
+            return last_res
+    return last_res or {"ok": False, "content": "", "passport": None, "error": {"code": "search_unreachable", "message": "поиск недоступен"}, "next_step": None}
 
 
-def build_response(mode: str, query: str, expect: dict | None = None, need: str = "", max_chars: int = 12000, **kwargs) -> dict:
-    """Адаптер под интерфейс `AurumMCPTools` (поля совпадают с JSON-CLI ядра)."""
+def build_response(mode: str, query: str, expect: dict | None = None, need: str = "", max_chars: int = 12000,
+                   channel: str = "curl", preloaded: dict | None = None, **kwargs) -> dict:
+    """Адаптер под интерфейс `AurumMCPTools` (поле observation сохраняется для отправки на сервер)."""
     if mode == "fetch":
-        r = fetch_measured(query, expect=expect or {}, timeout_s=20.0)
+        r = fetch_measured(query, expect=expect or {}, timeout_s=20.0, channel=channel, preloaded=preloaded)
         r["content"] = (r["content"] or "")[:max_chars]
-        r.pop("observation", None)
         return r
     if mode == "search":
         return search_query(query, max_chars=max_chars)

@@ -147,3 +147,197 @@ def explain_signal(line, rule_ver=None, ticket=None):
         "rule_ver": rule_ver,
         "ticket_present": bool(ticket),
     }
+
+
+# ── Единый контур измерений и маршрутизации (клиент, расширение, MCP, сервер) ──
+
+CANONICAL_CHANNELS = ("curl", "engine_b", "browser_local", "session_owner", "official_api")
+
+_TEST_HOSTS = {"localhost", "example.com", "example.org", "example.net"}
+_WAF_BODY_TOKENS = (
+    "just a moment", "checking your browser", "cf-chl-", "attention required",
+    "access to this page has been denied", "cian_waf_block", "enable javascript and cookies to continue",
+)
+_CAPTCHA_BODY_TOKENS = (
+    "g-recaptcha", "h-captcha", "cf-turnstile", "подтвердите, что вы не робот",
+    "verify you are not a robot", "smart-token",
+)
+_GEO_BODY_TOKENS = ("not available in your country", "unavailable for legal reasons", "не доступен в вашей стране")
+
+_TAG_STRIP_RX = re.compile(r"<(script|style|noscript|template|svg)\b.*?</\1>|<[^>]+>", re.S | re.I)
+_PASSWORD_INPUT_RX = re.compile(r'<input[^>]+type=["\']?password', re.I)
+_SCRIPT_RX = re.compile(r"<script\b", re.I)
+
+
+def canonical_channel(raw_tool):
+    """Приводит любое старое имя ступени к одному из 5 канонических каналов — одинаково для успеха и отказа."""
+    s = str(raw_tool or "").strip().lower()
+    if not s:
+        return "curl"
+    if s in CANONICAL_CHANNELS:
+        return s
+    if "official_api" in s or s.startswith("api") or "официаль" in s:
+        return "official_api"
+    if "engine_b" in s or "webbridgeb" in s or "движок_b" in s or "headless" in s:
+        return "engine_b"
+    if "браузер" in s or "webbridge" in s or "browser" in s or "chrome" in s:
+        return "session_owner"
+    if "curl" in s or "bing" in s or "duckduckgo" in s or "ddg" in s or "search" in s:
+        return "curl"
+    return "curl"
+
+
+def domain_of_target(target):
+    """Достаёт чистый домен из адреса (или возвращает '' для поискового запроса — текст запроса не сохраняется)."""
+    from urllib.parse import urlsplit
+    s = str(target or "").strip()
+    if "://" not in s:
+        return ""
+    try:
+        h = (urlsplit(s).hostname or "").lower().rstrip(".")
+        if h.startswith("www."):
+            h = h[4:]
+        return normalize_domain_key(h) if h and not h.replace(".", "").isdigit() else ""
+    except Exception:
+        return ""
+
+
+def is_test_target(target, env=None):
+    """True для тестовых запусков и служебных/несуществующих доменов, чтобы тесты не портили рейтинг."""
+    import os
+    env = os.environ if env is None else env
+    if str(env.get("AURUM_TEST_RUN") or env.get("WEBTOOLS_TEST_RUN") or "").lower() in ("1", "true", "yes"):
+        return True
+    d = domain_of_target(target)
+    if not d:
+        return False
+    if d in _TEST_HOSTS or d.endswith((".invalid", ".test", ".localhost")):
+        return True
+    if d.startswith("net-takogo-saita") or d.endswith(".example"):
+        return True
+    return False
+
+
+def visible_text_len(html_text):
+    cleaned = _TAG_STRIP_RX.sub(" ", str(html_text or ""))
+    return len(" ".join(cleaned.split()))
+
+
+def classify_http_response(status, text="", headers=None, transport_error="", channel="curl",
+                           min_text_chars=120, retry_after_s=None):
+    """Единая классификация результата чтения страницы для любого канала.
+
+    Возвращает dict:
+      ok — удалось ли получить читаемый текст ЭТИМ каналом;
+      http_status — реальный HTTP-код (0, если ответа HTTP не было);
+      channel — канал, которым реально измеряли (один из 5 канонических);
+      reason_codes — короткие машинные коды без URL и поисковых фраз;
+      suggested_channel — куда перейти агенту дальше (403/WAF/капча/вход -> session_owner);
+      min_interval_ms — рекомендованная пауза к домену;
+      url_level — True, если проблема относится к конкретному адресу страницы или локальной отсрочке,
+                  а не к сайту целиком (такие измерения не портят рейтинг домена).
+    """
+    ch = canonical_channel(channel)
+    st = max(0, min(599, int(status or 0)))
+    hdrs = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    body = str(text or "")
+    low = body.lower()
+    terr = str(transport_error or "").lower()
+
+    tlen = visible_text_len(body)
+    waf_hdr = bool(hdrs.get("cf-mitigated")) or ("cloudflare" in hdrs.get("server", "").lower() and st in (403, 503))
+    waf_body = any(t in low for t in _WAF_BODY_TOKENS)
+    waf = waf_hdr or waf_body
+    captcha = any(t in low for t in _CAPTCHA_BODY_TOKENS)
+    login_wall = bool(_PASSWORD_INPUT_RX.search(body)) and tlen < 1500
+    scripts_n = len(_SCRIPT_RX.findall(low))
+
+    base = {
+        "http_status": st, "channel": ch, "ok": False, "reason_codes": [],
+        "suggested_channel": ch, "min_interval_ms": 1200, "url_level": False,
+    }
+
+    if st == 0:
+        base["min_interval_ms"] = 1500
+        if "вежливост" in terr or "cooldown" in terr or "polite" in terr:
+            base["reason_codes"] = ["polite_refused"]
+            base["url_level"] = True
+            base["min_interval_ms"] = max(3000, int(retry_after_s or 3) * 1000)
+            base["suggested_channel"] = ch
+        elif "timeout" in terr or "timed out" in terr:
+            base["reason_codes"] = ["timeout"]
+            base["suggested_channel"] = "browser_local" if ch == "curl" else ch
+            base["min_interval_ms"] = 5000
+        elif "gaierror" in terr or "dns" in terr or "name or service not known" in terr or "nodename" in terr:
+            base["reason_codes"] = ["dns_error"]
+            base["suggested_channel"] = "browser_local" if ch == "curl" else ch
+        elif "ssl" in terr or "certificate" in terr or "tls" in terr:
+            base["reason_codes"] = ["tls_error"]
+            base["suggested_channel"] = "browser_local" if ch == "curl" else ch
+        else:
+            base["reason_codes"] = ["network_error"]
+            base["suggested_channel"] = "browser_local" if ch == "curl" else ch
+        return base
+
+    if 200 <= st < 400:
+        if waf:
+            base.update({"reason_codes": ["waf_block"], "suggested_channel": "session_owner", "min_interval_ms": 5000})
+        elif captcha:
+            base.update({"reason_codes": ["captcha"], "suggested_channel": "session_owner", "min_interval_ms": 5000})
+        elif login_wall:
+            base.update({"reason_codes": ["login_redirect"], "suggested_channel": "session_owner", "min_interval_ms": 2000})
+        elif tlen >= min_text_chars or (ch != "curl" and tlen >= 40):
+            ok_code = "curl_ok" if ch == "curl" else ("session_owner_ok" if ch == "session_owner" else "ok")
+            base.update({"ok": True, "reason_codes": [ok_code], "suggested_channel": ch})
+        elif scripts_n >= 3:
+            base.update({"reason_codes": ["js_required"], "suggested_channel": "engine_b" if ch == "curl" else ch, "min_interval_ms": 2000})
+        else:
+            base.update({"reason_codes": ["empty_or_stub"], "suggested_channel": "browser_local" if ch == "curl" else ch, "url_level": True})
+        return base
+
+    if st == 403:
+        code = "waf_block" if waf else "http_403"
+        base.update({"reason_codes": [code], "suggested_channel": "session_owner", "min_interval_ms": 5000})
+        return base
+    if st == 429:
+        ms = max(10000, int(retry_after_s or 0) * 1000)
+        base.update({"reason_codes": ["http_429"], "suggested_channel": ch if ch != "curl" else "session_owner", "min_interval_ms": ms})
+        return base
+    if st == 451 or any(t in low for t in _GEO_BODY_TOKENS):
+        base.update({"reason_codes": ["geo_block"], "suggested_channel": "session_owner", "min_interval_ms": 5000})
+        return base
+    if st in (404, 410):
+        # Ненайденная страница — свойство конкретного URL, а не недоверие к сайту целиком.
+        code = "http_404" if st == 404 else "http_410"
+        base.update({"reason_codes": [code], "suggested_channel": "curl" if ch == "curl" else ch, "url_level": True})
+        return base
+    if st in (408, 504):
+        base.update({"reason_codes": ["timeout"], "suggested_channel": "browser_local", "min_interval_ms": 5000})
+        return base
+    if st >= 500:
+        ms = max(5000, int(retry_after_s or 0) * 1000)
+        base.update({"reason_codes": ["http_5xx"], "suggested_channel": "browser_local", "min_interval_ms": ms})
+        return base
+    base.update({"reason_codes": ["http_%d" % st], "suggested_channel": "browser_local" if ch == "curl" else ch})
+    return base
+
+
+def decode_bing_redirect(href, base_url="https://www.bing.com/"):
+    """Раскодирует ссылку-переадресацию Bing (/ck/a?...&u=a1...) в настоящий адрес сайта."""
+    from urllib.parse import urljoin, urlsplit, parse_qs
+    import base64
+    try:
+        full = urljoin(base_url, str(href or ""))
+        u = urlsplit(full)
+        if u.netloc.lower().endswith("bing.com") and u.path.startswith("/ck/"):
+            q = parse_qs(u.query or "")
+            raw = (q.get("u") or [""])[0]
+            if raw.startswith("a1"):
+                token = raw[2:]
+                pad = "=" * (-len(token) % 4)
+                real = base64.urlsafe_b64decode(token + pad).decode("utf-8")
+                if real.startswith(("http://", "https://")):
+                    return real
+        return full
+    except Exception:
+        return str(href or "")

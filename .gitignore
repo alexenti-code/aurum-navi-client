@@ -5,3 +5,4 @@ config.json
 device_key.pem
 *.tmp
 passport*.json
+personal_config.json

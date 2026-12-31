@@ -218,6 +218,7 @@ def main(argv=None) -> int:
 
     if args.cmd == "fetch":
         host = (urlparse(args.url).hostname or "")
+        vr_channel = None
         try:
             vr = client.verdicts([host], "fetch") if host else {"ok": False}
         except Exception:
@@ -227,25 +228,43 @@ def main(argv=None) -> int:
                 if v.get("trust") == "skip" and "regulator_block" in (v.get("reason_codes") or []):
                     print(json.dumps({"ok": False, "error": {"code": "regulator_block", "message": "Домен в стоп-листе регулятора — чтение пропущено"}}, ensure_ascii=False, indent=2))
                     return 1
+                if v.get("domain") == host:
+                    vr_channel = (v.get("access") or {}).get("channel")
         expect = {}
         for pair in args.expect:
             if "=" in pair:
                 k, v = pair.split("=", 1)
                 expect[k.strip()] = v.strip()
         r = reader.fetch_measured(args.url, expect=expect)
+        observations = [r["observation"]]
+        if vr_channel == "session_owner" or (not r["ok"] and r.get("suggested_channel") == "session_owner"):
+            try:
+                import companion_bridge
+                pre = companion_bridge.fetch_via_browser(args.url, config_dir=cdir)
+                if isinstance(pre, dict) and (pre.get("html") or pre.get("status")):
+                    r2 = reader.fetch_measured(args.url, expect=expect, channel="session_owner", preloaded=pre)
+                    observations.append(r2["observation"])
+                    if r2["ok"] or not r["ok"]:
+                        r = r2
+            except Exception:
+                pass
         sig = None
         if r.get("passport"):
             sig = ed25519_sig.sign_json_b64(client._priv, r["passport"], "aurum-fact-passport")
         reported = None
-        if not args.no_report:
+        if not args.no_report and observations:
             try:
-                code, resp = client.post_signed("/v1/observation", {"observations": [r["observation"]]})
+                code, resp = client.post_signed("/v1/observation", {"observations": observations[:30]})
                 reported = resp if code == 200 else {"report_error_http": code}
             except Exception as e:
                 reported = {"report_error": type(e).__name__}
         r_out = {k: v for k, v in r.items() if k != "observation"}
         r_out["fact_passport_signature"] = {"namespace": "aurum-fact-passport", "signature_b64": sig} if sig else None
         r_out["observation_report"] = reported
+        r_out["observations_sent_details"] = [
+            {"domain": o["domain"], "channel": o["channel"], "http_status": o["http_status"], "ok": o["ok"], "reason_codes": o["reason_codes"]}
+            for o in observations[:30]
+        ]
         r_out["content"] = (r_out.get("content") or "")[:max(200, args.max_chars)]
         print(json.dumps(r_out, ensure_ascii=False, indent=2))
         return 0 if r.get("ok") else 1
@@ -279,7 +298,14 @@ def main(argv=None) -> int:
 
     if args.cmd == "mcp":
         from mcp_server import AurumMCPTools, MCPServerStdio
-        tools = AurumMCPTools(oracle_client=client, build_response_fn=reader.build_response, sign_priv=client._priv)
+        bfn = None
+        try:
+            import companion_bridge
+            bfn = lambda url: companion_bridge.fetch_via_browser(url, config_dir=cdir)
+        except Exception:
+            bfn = None
+        tools = AurumMCPTools(oracle_client=client, build_response_fn=reader.build_response,
+                              sign_priv=client._priv, browser_fetch_fn=bfn, report_observations=True)
         MCPServerStdio(tools).serve_lines(sys.stdin, sys.stdout)
         return 0
     return 2

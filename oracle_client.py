@@ -21,7 +21,6 @@ import urllib.error
 import urllib.request
 
 import ed25519_sig
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 KEYCHAIN_SERVICE = "aurum-navi/device-key"
 DEVICE_ID_ACCOUNT = "device-key-openssh-private"
@@ -109,13 +108,13 @@ class OracleClient:
         self.http_opener = http_opener or urllib.request.urlopen
         self._priv, self._pub_openssh, self.device_id = self._ensure_device_key()
 
-    def _ensure_device_key(self) -> tuple[Ed25519PrivateKey, str, str]:
+    def _ensure_device_key(self):
         existing = self.keystore.get()
         if existing:
             priv = ed25519_sig.load_private_key_pem(existing.encode("utf-8"))
             pub_text = ed25519_sig.public_key_openssh_text(priv.public_key())
             return priv, pub_text, ed25519_sig.openssh_pubkey_fingerprint_sha256(pub_text)
-        priv = Ed25519PrivateKey.generate()
+        priv = ed25519_sig.generate_private_key()
         pub_text = ed25519_sig.public_key_openssh_text(priv.public_key())
         pem = ed25519_sig.private_key_openssh_pem(priv).decode("ascii")
         self.keystore.set(pem)
