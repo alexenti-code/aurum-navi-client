@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.zip
+config.json
+device_key.pem
+*.tmp
+passport*.json

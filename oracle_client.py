@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Клиентский модуль Aurum Navi для серверного оракула и протокола Passport v2.
+
+- Подписывает запросы приватным ключом устройства Ed25519 (namespace "aurum-client-request").
+- Хранит приватный ключ устройства в macOS Keychain через интерактивный `/usr/bin/security -i`
+  (значение передаётся только в stdin — в списке аргументов процесса секрета нет никогда).
+- Для тестов и Linux предусмотрено хранилище в приватном файле `0600` (каталог `0700`).
+- Проверяет подпись каждого ответа оракула известным публичным ключом сервера (доверие к серверу
+  закреплено за отпечатком ключа, а не просто принимается из первого ответа).
+- Содержит PartnerVerifier — модель проверки принимающей площадкой (локальная проверка подписи
+  и aud, кэш CRL с TTL 60 с, опциональный push-бан от webhook).
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+import ed25519_sig
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+KEYCHAIN_SERVICE = "aurum-navi/device-key"
+DEVICE_ID_ACCOUNT = "device-key-openssh-private"
+
+
+class KeychainStore:
+    """Запись и чтение строкового приватного ключа в Keychain через security -i (stdin)."""
+
+    def __init__(self, service: str = KEYCHAIN_SERVICE, account: str = DEVICE_ID_ACCOUNT, runner=None):
+        self.service = service
+        self.account = account
+        self.runner = runner or subprocess.run
+
+    @staticmethod
+    def _validate_component(s: str) -> None:
+        # Строки сервиса/аккаунта входят в команду security -i — исключаем кавычки и переносы строк.
+        if not s or any(c in s for c in ('"', "\n", "\r", "\x00")):
+            raise ValueError("недопустимые символы в имени записи Keychain")
+
+    def set(self, secret_value: str) -> None:
+        self._validate_component(self.service)
+        self._validate_component(self.account)
+        # OpenSSH приватный ключ PEM содержит переносы строк — кодируем в base64 перед записью в Keychain.
+        b64_val = base64.b64encode(secret_value.encode("utf-8")).decode("ascii")
+        cmd = f'add-generic-password -U -s "{self.service}" -a "{self.account}" -w "{b64_val}"\n'
+        proc = self.runner(["/usr/bin/security", "-i"], input=cmd.encode("utf-8"),
+                           capture_output=True, timeout=20)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Keychain не приняла запись ключа (rc={proc.returncode})")
+        # Обратное чтение для подтверждения записи (паттерн aurum-twin).
+        got = self.get()
+        if got != secret_value:
+            raise RuntimeError("Ключ после записи в Keychain не совпал при чтении")
+
+    def get(self) -> str | None:
+        proc = self.runner(
+            ["/usr/bin/security", "find-generic-password", "-s", self.service, "-a", self.account, "-w"],
+            capture_output=True, timeout=15,
+        )
+        if proc.returncode != 0:
+            return None
+        raw = proc.stdout.strip() if isinstance(proc.stdout, bytes) else proc.stdout.strip().encode()
+        try:
+            return base64.b64decode(raw, validate=True).decode("utf-8")
+        except Exception:
+            # Обратная совместимость, если значение записано не в base64.
+            return raw.decode("utf-8")
+
+
+class PrivateFileKeyStore:
+    """Файловое хранилище приватного ключа с правами 0600 (каталог 0700) для тестов и Linux."""
+
+    def __init__(self, key_path: str):
+        self.key_path = os.path.abspath(key_path)
+        os.makedirs(os.path.dirname(self.key_path), mode=0o700, exist_ok=True)
+        os.chmod(os.path.dirname(self.key_path), 0o700)
+
+    def set(self, secret_value: str) -> None:
+        tmp = self.key_path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(secret_value)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.key_path)
+        os.chmod(self.key_path, 0o600)
+
+    def get(self) -> str | None:
+        if not os.path.exists(self.key_path):
+            return None
+        with open(self.key_path, "r", encoding="utf-8") as f:
+            return f.read()
+
+
+class OracleClient:
+    def __init__(self, server_url: str, server_pubkey_openssh: str, keystore, client_key: str | None = None,
+                 timeout_s: float = 15.0, clock=time.time, http_opener=None):
+        self.server_url = server_url.rstrip("/")
+        self.server_pubkey = server_pubkey_openssh
+        self.keystore = keystore
+        self.client_key = client_key
+        self.timeout_s = timeout_s
+        self.clock = clock
+        self.http_opener = http_opener or urllib.request.urlopen
+        self._priv, self._pub_openssh, self.device_id = self._ensure_device_key()
+
+    def _ensure_device_key(self) -> tuple[Ed25519PrivateKey, str, str]:
+        existing = self.keystore.get()
+        if existing:
+            priv = ed25519_sig.load_private_key_pem(existing.encode("utf-8"))
+            pub_text = ed25519_sig.public_key_openssh_text(priv.public_key())
+            return priv, pub_text, ed25519_sig.openssh_pubkey_fingerprint_sha256(pub_text)
+        priv = Ed25519PrivateKey.generate()
+        pub_text = ed25519_sig.public_key_openssh_text(priv.public_key())
+        pem = ed25519_sig.private_key_openssh_pem(priv).decode("ascii")
+        self.keystore.set(pem)
+        return priv, pub_text, ed25519_sig.openssh_pubkey_fingerprint_sha256(pub_text)
+
+    @property
+    def public_key_openssh(self) -> str:
+        return self._pub_openssh
+
+    def device_pubkey_pem_pair(self):
+        return self._priv, self._pub_openssh
+
+    def _http(self, method: str, path: str, payload: dict | None = None, extra_headers: dict | None = None) -> tuple[int, dict]:
+        import hashlib
+        import secrets as _s
+        from urllib.parse import urlparse
+
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8") if payload is not None else b""
+        clean_path = urlparse(path).path
+        ts = int(self.clock())
+        nonce = _s.token_hex(16)
+        body_sha = hashlib.sha256(body).hexdigest()
+        msg = f"{method.upper()}\n{clean_path}\n{ts}\n{nonce}\n{body_sha}".encode("utf-8")
+        sig = ed25519_sig.sign_detached(self._priv, msg, "aurum-client-request")
+        headers = {
+            "X-Aurum-Device": self.device_id,
+            "X-Aurum-Timestamp": str(ts),
+            "X-Aurum-Nonce": nonce,
+            "X-Aurum-Signature": base64.b64encode(sig).decode("ascii"),
+        }
+        if body:
+            headers["Content-Type"] = "application/json"
+        if extra_headers:
+            headers.update(extra_headers)
+        if self.client_key:
+            headers["Authorization"] = "Bearer " + self.client_key
+
+        req = urllib.request.Request(self.server_url + path, data=(body if method == "POST" else None),
+                                     headers=headers, method=method)
+        try:
+            with self.http_opener(req, timeout=self.timeout_s) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read().decode("utf-8"))
+            finally:
+                e.close()
+
+    def _unwrap_signed(self, resp: dict, expected_ns: str) -> dict:
+        if not isinstance(resp, dict) or "payload" not in resp or "signature_b64" not in resp:
+            raise ValueError("ответ сервера не является подписанным конвертом")
+        if resp.get("namespace") != expected_ns:
+            raise ValueError(f"неожиданное пространство имён подписи: {resp.get('namespace')!r}")
+        if not ed25519_sig.verify_json_b64(self.server_pubkey, resp["payload"], resp["signature_b64"], expected_ns):
+            raise ValueError("подпись ответа сервера оракула не прошла проверку")
+        return resp["payload"]
+
+    def post_signed(self, path: str, payload: dict) -> tuple[int, dict]:
+        return self._http("POST", path, payload)
+
+    def master_passport_envelope(self) -> dict:
+        code, resp = self._http("GET", "/v1/passport")
+        if code != 200:
+            raise RuntimeError(f"Оракул не выдал Master Passport (HTTP {code}): {resp.get('code', resp)}")
+        self._unwrap_signed(resp, "aurum-passport")
+        return resp
+
+    def verdicts(self, domains: list[str], purpose: str = "fetch") -> dict:
+        code, resp = self._http("POST", "/v1/verdict", {"domains": list(domains), "purpose": purpose})
+        if code != 200:
+            return {"ok": False, "http": code, "error": resp}
+        payload = self._unwrap_signed(resp, "aurum-verdict")
+        return {"ok": True, **payload}
+
+    def master_passport(self) -> dict:
+        code, resp = self._http("GET", "/v1/passport")
+        if code != 200:
+            return {"ok": False, "http": code, "error": resp}
+        return {"ok": True, **self._unwrap_signed(resp, "aurum-passport")}
+
+    def presentation_token(self, aud: str, partner_id: str | None = None) -> dict:
+        body = {"aud": aud}
+        if partner_id:
+            body["partner_id"] = partner_id
+        code, resp = self._http("POST", "/v1/passport/token", body)
+        if code != 200:
+            return {"ok": False, "http": code, "error": resp}
+        env = self._unwrap_signed(resp, "aurum-pt")
+        # Возвращаем конверт предъявления, а не распакованное payload, чтобы площадка проверяла подпись сама.
+        return {"ok": True, "token": resp, "claims": env}
+
+
+class PartnerVerifier:
+    """Модель проверяющей стороны (B2B-площадки) по спецификации v2 раздел 4."""
+
+    def __init__(self, server_pubkey_openssh: str, audience_domain: str,
+                 crl_fetcher=None, crl_cache_ttl_s: int = 60, clock=time.time):
+        self.server_pubkey = server_pubkey_openssh
+        self.audience = audience_domain
+        self.crl_fetcher = crl_fetcher  # функция () -> подписанный CRL-конверт или None
+        self.crl_cache_ttl_s = int(crl_cache_ttl_s)
+        self.clock = clock
+        self._crl_cache: dict | None = None
+        self._crl_fetched_at = 0.0
+        self.pushed_revoked_devices: set[str] = set()
+        self.pushed_revoked_jtis: set[str] = set()
+
+    def on_webhook(self, payload: dict) -> None:
+        """Push-обработчик тревожного вебхука от сервера оракула (мгновенный локальный бан)."""
+        ev = payload.get("event")
+        if ev == "passport.revoked":
+            dk = payload.get("device_key_sha256")
+            if dk:
+                self.pushed_revoked_devices.add(str(dk))
+            jti = payload.get("jti")
+            if jti:
+                self.pushed_revoked_jtis.add(str(jti))
+
+    def _refresh_crl_if_needed(self, force: bool = False) -> None:
+        now = self.clock()
+        if self.crl_fetcher is None:
+            return
+        if not force and self._crl_cache is not None and (now - self._crl_fetched_at) < self.crl_cache_ttl_s:
+            return
+        env = self.crl_fetcher()
+        if not isinstance(env, dict) or env.get("namespace") != "aurum-crl":
+            return
+        if not ed25519_sig.verify_json_b64(self.server_pubkey, env["payload"], env["signature_b64"], "aurum-crl"):
+            return
+        self._crl_cache = env["payload"]
+        self._crl_fetched_at = now
+
+    def verify(self, token_envelope: dict, expected_aud: str | None = None) -> dict:
+        now = self.clock()
+        expected_aud = expected_aud or self.audience
+        # 1. Локальная проверка подписи без сети (как требует схема локальной проверки Ed25519).
+        if not isinstance(token_envelope, dict) or token_envelope.get("namespace") != "aurum-pt":
+            return {"valid": False, "reason_codes": ["bad_token_envelope"]}
+        p = token_envelope.get("payload") or {}
+        if not ed25519_sig.verify_json_b64(self.server_pubkey, p, token_envelope.get("signature_b64", ""), "aurum-pt"):
+            return {"valid": False, "reason_codes": ["bad_signature"]}
+        if p.get("aud") != expected_aud:
+            return {"valid": False, "reason_codes": ["aud_mismatch"]}
+        if int(p.get("exp", 0)) <= int(now):
+            return {"valid": False, "reason_codes": ["token_expired"]}
+        dev_id = (p.get("cnf") or {}).get("device_key_sha256", "")
+        jti = str(p.get("jti", ""))
+        if dev_id in self.pushed_revoked_devices or jti in self.pushed_revoked_jtis:
+            return {"valid": False, "reason_codes": ["revoked_by_push_webhook"]}
+
+        # 2. Pull-режим: кэш CRL на 60 секунд (при наличии fetcher).
+        self._refresh_crl_if_needed(force=(self._crl_cache is None))
+        if self._crl_cache:
+            if dev_id in self._crl_cache.get("revoked_device_key_sha256", []):
+                return {"valid": False, "reason_codes": ["in_crl_revoked_device"]}
+            if jti in self._crl_cache.get("revoked_jti", []):
+                return {"valid": False, "reason_codes": ["in_crl_revoked_jti"]}
+        return {"valid": True, "pts": p.get("pts"), "archetype": p.get("archetype"), "tier": p.get("tier")}
