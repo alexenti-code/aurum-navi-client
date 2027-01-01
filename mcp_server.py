@@ -111,7 +111,7 @@ def default_build_response(mode: str, query: str, **kwargs):
 
 class AurumMCPTools:
     def __init__(self, oracle_client=None, build_response_fn=None, sign_priv=None,
-                 domain_normalizer=None, browser_fetch_fn=None, browser_search_fn=None, report_observations: bool = True):
+                 domain_normalizer=None, browser_fetch_fn=None, browser_search_fn=None, report_observations: bool = False):
         self.oracle = oracle_client
         self.browser_fetch_fn = browser_fetch_fn
         self.browser_search_fn = browser_search_fn
@@ -200,7 +200,10 @@ class AurumMCPTools:
         max_chars = max(200, min(int(max_chars), 200000))
         host = urlparse(url).hostname or ""
         vr_channel = None
+        vr_block_curl = False
 
+        # Спрашиваем маршрут ДО попытки чтения; вердикт кэшируется в OracleClient на ttl_s.
+        # Если сервер недоступен (vr.get("ok") False или исключение) — локальное чтение идёт само.
         if self.oracle is not None and host:
             try:
                 vr = self.oracle.verdicts([self._norm(host)], "fetch")
@@ -211,54 +214,75 @@ class AurumMCPTools:
                                 "ok": False, "url": url, "content": "",
                                 "error": {"code": "regulator_block", "message": "домен в стоп-листе регулятора (РКН)"},
                                 "next_step": {"action": "skip_source_and_choose_lawful_alternative",
-                                              "detail": "Не обходить ограничение; выбрать другой законный источник из выдачи оракула."},
+                                              "detail": "Не обходить ограничение; выбрать другой законный источник."},
                             }
                         if item.get("domain") == self._norm(host):
                             acc = item.get("access") or {}
                             vr_channel = acc.get("channel") or vr_channel
+                            vr_block_curl = bool(acc.get("block_curl")) or bool(item.get("block_curl"))
             except Exception:
                 pass
 
-        resp = self._build_response("fetch", url, expect=dict(expect or {}), max_chars=max_chars)
+        # Если сервер заранее знает, что простой запрос тут закрыт (block_curl / session_owner),
+        # идём СРАЗУ в браузер — без бесполезной попытки простого запроса. Если браузер не дал страницу,
+        # откатываемся на локальный простой запрос (он на стороне машины пользователя).
+        prefer_browser = bool(self.browser_fetch_fn is not None and (vr_channel == "session_owner" or vr_block_curl))
+        resp = None
         observations = []
-        if isinstance(resp.get("observation"), dict):
-            observations.append(resp["observation"])
-
-        # Автоматический второй канал: если сервер рекомендует личный браузер или простой запрос упёрся в защиту,
-        # а мост к расширению браузера доступен — читаем в сессии пользователя и измеряем честный результат этого канала.
-        # Если простой запрос не удался по ЛЮБОЙ причине (включая HTTP 200 с пустой JS-заглушкой empty_or_stub)
-        # или сервер сразу советует session_owner — при подключённом браузерном мосте пробуем личную сессию браузера.
-        need_session = bool(self.browser_fetch_fn is not None and ((vr_channel == "session_owner") or not resp.get("ok")))
-        if need_session and self.browser_fetch_fn is not None:
+        if prefer_browser:
             try:
                 pre = self.browser_fetch_fn(url)
                 if isinstance(pre, dict) and (pre.get("html") or pre.get("body") or pre.get("status")):
-                    resp2 = self._build_response("fetch", url, expect=dict(expect or {}), max_chars=max_chars,
-                                                 channel="session_owner", preloaded=pre)
-                    if isinstance(resp2, dict) and isinstance(resp2.get("observation"), dict):
-                        observations.append(resp2["observation"])
-                    if isinstance(resp2, dict) and (resp2.get("ok") or not resp.get("ok")):
-                        resp = resp2
+                    resp = self._build_response("fetch", url, expect=dict(expect or {}), max_chars=max_chars,
+                                                channel="session_owner", preloaded=pre)
             except Exception:
-                pass
+                resp = None
+            if isinstance(resp, dict) and isinstance(resp.get("observation"), dict):
+                observations.append(resp["observation"])
+            if not (isinstance(resp, dict) and resp.get("ok")):
+                resp = self._build_response("fetch", url, expect=dict(expect or {}), max_chars=max_chars)
+                if isinstance(resp, dict) and isinstance(resp.get("observation"), dict):
+                    observations.append(resp["observation"])
+        else:
+            resp = self._build_response("fetch", url, expect=dict(expect or {}), max_chars=max_chars)
+            if isinstance(resp.get("observation"), dict):
+                observations.append(resp["observation"])
+            # Локальная вторая попытка через браузер — только если простой запрос реально не дал страницу.
+            if not resp.get("ok") and self.browser_fetch_fn is not None:
+                try:
+                    pre = self.browser_fetch_fn(url)
+                    if isinstance(pre, dict) and (pre.get("html") or pre.get("body") or pre.get("status")):
+                        resp2 = self._build_response("fetch", url, expect=dict(expect or {}), max_chars=max_chars,
+                                                     channel="session_owner", preloaded=pre)
+                        if isinstance(resp2, dict):
+                            if isinstance(resp2.get("observation"), dict):
+                                observations.append(resp2["observation"])
+                            if resp2.get("ok") or not resp.get("ok"):
+                                resp = resp2
+                except Exception:
+                    pass
 
-        used_channel = (resp.get("facts") or {}).get("channel") or (observations[-1]["channel"] if observations else None)
-        reports = [self._report_observation(o) for o in observations[:3]]
+        used_channel = None
+        if isinstance(resp.get("facts"), dict):
+            used_channel = resp["facts"].get("channel")
+        if not used_channel and observations:
+            used_channel = observations[-1].get("channel")
+        if not used_channel:
+            used_channel = vr_channel
 
         passport = resp.get("passport")
         pass_sig = None
         if passport is not None and self.sign_priv is not None:
             pass_sig = {
                 "namespace": NS_FACT,
-                "alg": "Ed25519",
                 "alg": aurum_sig.ALG,
                 "signature_b64": aurum_sig.sign_json_b64(self.sign_priv, passport, NS_FACT),
             }
-        return {
+        out = {
             "ok": bool(resp.get("ok")),
             "url": url,
             "used_channel": used_channel,
-            "suggested_channel": resp.get("suggested_channel"),
+            "suggested_channel": vr_channel or resp.get("suggested_channel"),
             "content": resp.get("content") or "",
             "passport_sha256": resp.get("passport_sha256"),
             "fact_passport": passport,
@@ -266,12 +290,16 @@ class AurumMCPTools:
             "facts": resp.get("facts"),
             "error": resp.get("error"),
             "next_step": resp.get("next_step"),
-            "observation_report": {
+        }
+        # По умолчанию статистика посещений НЕ отправляется. Блок появляется только в явном добровольном режиме.
+        if self.report_observations:
+            reports = [self._report_observation(o) for o in observations[:3]]
+            out["observation_report"] = {
                 "sent_count": sum(1 for r in reports if r.get("sent")),
                 "sent_details": reports,
-                "what_it_means": "На сервер отправлены только домен, способ чтения, код HTTP, время, объём и короткие коды исхода — без адресов страниц и поисковых фраз.",
-            },
-        }
+                "what_it_means": "Добровольный режим включён вручную: на сервер ушли только домен, способ чтения, код HTTP, время, объём и короткие коды исхода — без адресов страниц и поисковых фраз.",
+            }
+        return out
 
     def tool_search(self, query: str, need: str = "", max_chars: int = 12000) -> dict:
         if not isinstance(query, str) or not query.strip():
@@ -302,7 +330,7 @@ class AurumMCPTools:
         # 2. Запасной путь: лёгкий HTTP-поиск с проверкой релевантности выдачи.
         if raw is None:
             raw = self._build_response("search", query, need=need, max_chars=max_chars)
-            sr_report = self._report_observation(raw.get("observation")) if isinstance(raw.get("observation"), dict) else None
+            sr_report = (self._report_observation(raw.get("observation")) if self.report_observations and isinstance(raw.get("observation"), dict) else None)
             rl = raw.get("links") if isinstance(raw.get("links"), list) else []
             rt = raw.get("titles") if isinstance(raw.get("titles"), list) else []
             for idx_u, u_t in enumerate(rl):
@@ -345,7 +373,10 @@ class AurumMCPTools:
         if self.oracle is not None:
             for i in range(0, min(len(dom_order), 90), 30):
                 batch = dom_order[i:i + 30]
-                vr = self.oracle.verdicts(batch, "search")
+                try:
+                    vr = self.oracle.verdicts(batch, "search")
+                except Exception:
+                    vr = {"ok": False}
                 if vr.get("ok"):
                     for item in vr.get("verdicts", []):
                         verdict_map[item["domain"]] = item
@@ -378,7 +409,7 @@ class AurumMCPTools:
         if skipped:
             lines.append(f"Оракул отсеял доменов кандидатов: {len(skipped)} (не открывать их без отдельного основания; причины в поле filtered_out).")
 
-        return {
+        out = {
             "ok": bool(raw.get("ok")),
             "query": query,
             "content": "\n".join(lines),
@@ -387,9 +418,13 @@ class AurumMCPTools:
             "search_via_browser_bridge": bridge_used,
             "text_read": False,
             "next_step": {"action": "read_selected_urls_with_aurum_fetch", "detail": "Выберите 2–4 подходящих URL из candidates и откройте их через aurum_fetch (url=..., expect={}), затем проверяйте факты по тексту content."},
-            "search_source_report": sr_report,
-            "oracle_verified": bool(self.oracle is not None and verdict_map),
-        }
+                        "oracle_verified": bool(self.oracle is not None and verdict_map),
+                }
+        if self.report_observations and sr_report is not None:
+            out["search_source_report"] = sr_report
+        return out
+
+
 
 
 class MCPServerStdio:

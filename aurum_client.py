@@ -188,6 +188,7 @@ def main(argv=None) -> int:
     pv = sub.add_parser("verdicts"); pv.add_argument("--domains", required=True, help="Домены через запятую (1–30)")
     pv.add_argument("--purpose", choices=("fetch", "search"), default="fetch")
     pf = sub.add_parser("fetch"); pf.add_argument("--url", required=True); pf.add_argument("--expect", action="append", default=[])
+    pf.add_argument("--report", action="store_true", help="Добровольно отправить технический замер на сервер (по умолчанию выключено)")
     pf.add_argument("--max-chars", type=int, default=12000); pf.add_argument("--no-report", action="store_true")
     pb = sub.add_parser("observe-batch"); pb.add_argument("--file", required=True); pb.add_argument("--interval", type=float, default=2.0)
     pb.add_argument("--no-report", action="store_true")
@@ -226,6 +227,8 @@ def main(argv=None) -> int:
     if args.cmd == "fetch":
         host = (urlparse(args.url).hostname or "")
         vr_channel = None
+        vr_block_curl = False
+        # Вердикт с локальным кэшем ttl_s внутри OracleClient; при недоступном сервере идём локально.
         try:
             vr = client.verdicts([host], "fetch") if host else {"ok": False}
         except Exception:
@@ -236,42 +239,52 @@ def main(argv=None) -> int:
                     print(json.dumps({"ok": False, "error": {"code": "regulator_block", "message": "Домен в стоп-листе регулятора — чтение пропущено"}}, ensure_ascii=False, indent=2))
                     return 1
                 if v.get("domain") == host:
-                    vr_channel = (v.get("access") or {}).get("channel")
+                    acc = v.get("access") or {}
+                    vr_channel = acc.get("channel")
+                    vr_block_curl = bool(acc.get("block_curl")) or bool(v.get("block_curl"))
         expect = {}
         for pair in args.expect:
             if "=" in pair:
                 k, v = pair.split("=", 1)
                 expect[k.strip()] = v.strip()
-        r = reader.fetch_measured(args.url, expect=expect)
-        observations = [r["observation"]]
-        if vr_channel == "session_owner" or not r["ok"]:
+
+        def _try_browser():
             try:
                 import companion_bridge
                 pre = companion_bridge.fetch_via_browser(args.url, config_dir=cdir)
                 if isinstance(pre, dict) and (pre.get("html") or pre.get("status")):
-                    r2 = reader.fetch_measured(args.url, expect=expect, channel="session_owner", preloaded=pre)
-                    observations.append(r2["observation"])
-                    if r2["ok"] or not r["ok"]:
-                        r = r2
+                    return reader.fetch_measured(args.url, expect=expect, channel="session_owner", preloaded=pre)
             except Exception:
                 pass
-        sig = None
-        if r.get("passport"):
-            sig = aurum_sig.sign_json_b64(client._priv, r["passport"], "aurum-fact-passport")
+            return None
+
+        # Маршрут сервера применяется ДО попытки: не тратим пустую простую попытку, если сервер сказал browser.
+        r = None
+        if vr_channel == "session_owner" or vr_block_curl:
+            r = _try_browser()
+        if r is None or not r.get("ok"):
+            r_local = reader.fetch_measured(args.url, expect=expect)
+            if r is None or not r.get("ok"):
+                r = r_local if (r_local.get("ok") or not r.get("ok")) else r
+        if not r.get("ok") and not (vr_channel == "session_owner" or vr_block_curl):
+            r_br = _try_browser()
+            if r_br is not None and (r_br.get("ok") or not r.get("ok")):
+                r = r_br
+
+        # По умолчанию статистика посещений НЕ отправляется. Только явная добровольная галочка --report.
         reported = None
-        if not args.no_report and observations:
-            try:
-                code, resp = client.post_signed("/v1/observation", {"observations": observations[:30]})
-                reported = resp if code == 200 else {"report_error_http": code}
-            except Exception as e:
-                reported = {"report_error": type(e).__name__}
+        if getattr(args, "report", False):
+            obs = [r["observation"]] if isinstance(r.get("observation"), dict) else []
+            if obs:
+                try:
+                    code, resp = client.post_signed("/v1/observation", {"observations": obs})
+                    reported = resp if code == 200 else {"report_error_http": code}
+                except Exception as e:
+                    reported = {"report_error": type(e).__name__}
         r_out = {k: v for k, v in r.items() if k != "observation"}
-        r_out["fact_passport_signature"] = {"namespace": "aurum-fact-passport", "alg": aurum_sig.ALG, "signature_b64": sig} if sig else None
-        r_out["observation_report"] = reported
-        r_out["observations_sent_details"] = [
-            {"domain": o["domain"], "channel": o["channel"], "http_status": o["http_status"], "ok": o["ok"], "reason_codes": o["reason_codes"]}
-            for o in observations[:30]
-        ]
+        r_out["suggested_channel"] = vr_channel
+        if reported is not None:
+            r_out["observation_report"] = reported
         r_out["content"] = (r_out.get("content") or "")[:max(200, args.max_chars)]
         print(json.dumps(r_out, ensure_ascii=False, indent=2))
         return 0 if r.get("ok") else 1
@@ -316,7 +329,7 @@ def main(argv=None) -> int:
             sfn = None
         tools = AurumMCPTools(oracle_client=client, build_response_fn=reader.build_response,
                               sign_priv=client._priv, browser_fetch_fn=bfn, browser_search_fn=sfn,
-                              report_observations=True)
+                              report_observations=False)
         MCPServerStdio(tools).serve_lines(sys.stdin, sys.stdout)
         return 0
     return 2

@@ -16,6 +16,7 @@ import base64
 import json
 import os
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -107,6 +108,8 @@ class OracleClient:
         self.clock = clock
         self.http_opener = http_opener or urllib.request.urlopen
         self._priv, self._pub_text, self.device_id = self._ensure_device_key()
+        self._vcache_lock = threading.Lock()
+        self._vcache: dict = {}
 
     def _ensure_device_key(self):
         existing = self.keystore.get()
@@ -162,6 +165,10 @@ class OracleClient:
                 return e.code, json.loads(e.read().decode("utf-8"))
             finally:
                 e.close()
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            # Сервер недоступен (сеть, таймаут, закрытый порт): возвращаем структурированный отказ,
+            # а не исключение — локальное чтение сайтов на клиенте должно продолжаться.
+            return 503, {"ok": False, "code": "oracle_unreachable", "detail": type(e).__name__}
 
     def _unwrap_signed(self, resp: dict, expected_ns: str) -> dict:
         if not isinstance(resp, dict) or "payload" not in resp or "signature_b64" not in resp:
@@ -185,11 +192,46 @@ class OracleClient:
         return resp
 
     def verdicts(self, domains: list[str], purpose: str = "fetch") -> dict:
-        code, resp = self._http("POST", "/v1/verdict", {"domains": list(domains), "purpose": purpose})
-        if code != 200:
-            return {"ok": False, "http": code, "error": resp}
-        payload = self._unwrap_signed(resp, "aurum-verdict")
-        return {"ok": True, **payload}
+        """Запрос вердиктов с локальным кэшем на время ttl_s из ответа сервера.
+
+        Повторный вопрос про тот же домен и purpose внутри TTL не ходит на сервер,
+        но новые домены уходят только свежим пакетом (поэтому учёт живого паспорта на сервере продолжается).
+        """
+        req_domains = []
+        for d in domains:
+            s = str(d)
+            if s not in req_domains:
+                req_domains.append(s)
+        now = float(self.clock())
+        cached_map: dict = {}
+        with self._vcache_lock:
+            for d in req_domains:
+                hit = self._vcache.get((d, purpose))
+                if hit and hit["expires_at"] > now:
+                    cached_map[d] = hit["item"]
+            to_fetch = [d for d in req_domains if d not in cached_map]
+        base_payload = None
+        if to_fetch:
+            code, resp = self._http("POST", "/v1/verdict", {"domains": to_fetch, "purpose": purpose})
+            if code != 200:
+                return {"ok": False, "http": code, "error": resp}
+            fresh_payload = self._unwrap_signed(resp, "aurum-verdict")
+            ttl = int(fresh_payload.get("ttl_s") or 300)
+            with self._vcache_lock:
+                for item in fresh_payload.get("verdicts") or []:
+                    dm = str(item.get("domain") or "")
+                    if dm:
+                        self._vcache[(dm, purpose)] = {"item": item, "expires_at": self.clock() + ttl}
+                        cached_map[dm] = item
+            base_payload = fresh_payload
+        ordered = [cached_map[d] for d in req_domains if d in cached_map]
+        out = dict(base_payload) if base_payload is not None else {
+            "rule_ver": 0, "ttl_s": 300, "purpose": purpose, "ok": True,
+        }
+        out["ok"] = True
+        out["purpose"] = purpose
+        out["verdicts"] = ordered
+        return out
 
     def master_passport(self) -> dict:
         code, resp = self._http("GET", "/v1/passport")
