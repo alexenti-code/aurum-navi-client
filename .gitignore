@@ -3,6 +3,8 @@ __pycache__/
 *.zip
 config.json
 device_key.pem
+device_mldsa65.pem
+vendor/
 *.tmp
 passport*.json
 personal_config.json

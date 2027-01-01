@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Клиентский модуль Aurum Navi для серверного оракула и протокола Passport v2.
 
-- Подписывает запросы приватным ключом устройства Ed25519 (namespace "aurum-client-request").
+- Подписывает запросы приватным ключом устройства ML-DSA-65 (namespace "aurum-client-request").
 - Хранит приватный ключ устройства в macOS Keychain через интерактивный `/usr/bin/security -i`
   (значение передаётся только в stdin — в списке аргументов процесса секрета нет никогда).
 - Для тестов и Linux предусмотрено хранилище в приватном файле `0600` (каталог `0700`).
@@ -20,10 +20,10 @@ import time
 import urllib.error
 import urllib.request
 
-import ed25519_sig
+import aurum_sig
 
 KEYCHAIN_SERVICE = "aurum-navi/device-key"
-DEVICE_ID_ACCOUNT = "device-key-openssh-private"
+DEVICE_ID_ACCOUNT = "device-key-mldsa65-pem"
 
 
 class KeychainStore:
@@ -43,7 +43,7 @@ class KeychainStore:
     def set(self, secret_value: str) -> None:
         self._validate_component(self.service)
         self._validate_component(self.account)
-        # OpenSSH приватный ключ PEM содержит переносы строк — кодируем в base64 перед записью в Keychain.
+        # Приватный ключ ML-DSA PEM содержит переносы строк — кодируем в base64 перед записью в Keychain.
         b64_val = base64.b64encode(secret_value.encode("utf-8")).decode("ascii")
         cmd = f'add-generic-password -U -s "{self.service}" -a "{self.account}" -w "{b64_val}"\n'
         proc = self.runner(["/usr/bin/security", "-i"], input=cmd.encode("utf-8"),
@@ -97,35 +97,35 @@ class PrivateFileKeyStore:
 
 
 class OracleClient:
-    def __init__(self, server_url: str, server_pubkey_openssh: str, keystore, client_key: str | None = None,
+    def __init__(self, server_url: str, server_pubkey: str, keystore, client_key: str | None = None,
                  timeout_s: float = 15.0, clock=time.time, http_opener=None):
         self.server_url = server_url.rstrip("/")
-        self.server_pubkey = server_pubkey_openssh
+        self.server_pubkey = server_pubkey
         self.keystore = keystore
         self.client_key = client_key
         self.timeout_s = timeout_s
         self.clock = clock
         self.http_opener = http_opener or urllib.request.urlopen
-        self._priv, self._pub_openssh, self.device_id = self._ensure_device_key()
+        self._priv, self._pub_text, self.device_id = self._ensure_device_key()
 
     def _ensure_device_key(self):
         existing = self.keystore.get()
         if existing:
-            priv = ed25519_sig.load_private_key_pem(existing.encode("utf-8"))
-            pub_text = ed25519_sig.public_key_openssh_text(priv.public_key())
-            return priv, pub_text, ed25519_sig.openssh_pubkey_fingerprint_sha256(pub_text)
-        priv = ed25519_sig.generate_private_key()
-        pub_text = ed25519_sig.public_key_openssh_text(priv.public_key())
-        pem = ed25519_sig.private_key_openssh_pem(priv).decode("ascii")
+            priv = aurum_sig.load_private_key_pem(existing.encode("utf-8"))
+            pub_text = aurum_sig.public_key_text(priv.public_key())
+            return priv, pub_text, aurum_sig.public_key_fingerprint_sha256(pub_text)
+        priv = aurum_sig.generate_private_key()
+        pub_text = aurum_sig.public_key_text(priv.public_key())
+        pem = aurum_sig.private_key_pem(priv).decode("ascii")
         self.keystore.set(pem)
-        return priv, pub_text, ed25519_sig.openssh_pubkey_fingerprint_sha256(pub_text)
+        return priv, pub_text, aurum_sig.public_key_fingerprint_sha256(pub_text)
 
     @property
-    def public_key_openssh(self) -> str:
-        return self._pub_openssh
+    def public_key_text(self) -> str:
+        return self._pub_text
 
     def device_pubkey_pem_pair(self):
-        return self._priv, self._pub_openssh
+        return self._priv, self._pub_text
 
     def _http(self, method: str, path: str, payload: dict | None = None, extra_headers: dict | None = None) -> tuple[int, dict]:
         import hashlib
@@ -138,7 +138,7 @@ class OracleClient:
         nonce = _s.token_hex(16)
         body_sha = hashlib.sha256(body).hexdigest()
         msg = f"{method.upper()}\n{clean_path}\n{ts}\n{nonce}\n{body_sha}".encode("utf-8")
-        sig = ed25519_sig.sign_detached(self._priv, msg, "aurum-client-request")
+        sig = aurum_sig.sign_detached(self._priv, msg, "aurum-client-request")
         headers = {
             "X-Aurum-Device": self.device_id,
             "X-Aurum-Timestamp": str(ts),
@@ -168,7 +168,9 @@ class OracleClient:
             raise ValueError("ответ сервера не является подписанным конвертом")
         if resp.get("namespace") != expected_ns:
             raise ValueError(f"неожиданное пространство имён подписи: {resp.get('namespace')!r}")
-        if not ed25519_sig.verify_json_b64(self.server_pubkey, resp["payload"], resp["signature_b64"], expected_ns):
+        if resp.get("alg") != aurum_sig.ALG:
+            raise ValueError(f"неподдерживаемый алгоритм подписи ответа: {resp.get('alg')!r}")
+        if not aurum_sig.verify_json_b64(self.server_pubkey, resp["payload"], resp["signature_b64"], expected_ns):
             raise ValueError("подпись ответа сервера оракула не прошла проверку")
         return resp["payload"]
 
@@ -210,9 +212,9 @@ class OracleClient:
 class PartnerVerifier:
     """Модель проверяющей стороны (B2B-площадки) по спецификации v2 раздел 4."""
 
-    def __init__(self, server_pubkey_openssh: str, audience_domain: str,
+    def __init__(self, server_pubkey: str, audience_domain: str,
                  crl_fetcher=None, crl_cache_ttl_s: int = 60, clock=time.time):
-        self.server_pubkey = server_pubkey_openssh
+        self.server_pubkey = server_pubkey
         self.audience = audience_domain
         self.crl_fetcher = crl_fetcher  # функция () -> подписанный CRL-конверт или None
         self.crl_cache_ttl_s = int(crl_cache_ttl_s)
@@ -240,9 +242,9 @@ class PartnerVerifier:
         if not force and self._crl_cache is not None and (now - self._crl_fetched_at) < self.crl_cache_ttl_s:
             return
         env = self.crl_fetcher()
-        if not isinstance(env, dict) or env.get("namespace") != "aurum-crl":
+        if not isinstance(env, dict) or env.get("namespace") != "aurum-crl" or env.get("alg") != aurum_sig.ALG:
             return
-        if not ed25519_sig.verify_json_b64(self.server_pubkey, env["payload"], env["signature_b64"], "aurum-crl"):
+        if not aurum_sig.verify_json_b64(self.server_pubkey, env["payload"], env["signature_b64"], "aurum-crl"):
             return
         self._crl_cache = env["payload"]
         self._crl_fetched_at = now
@@ -250,11 +252,11 @@ class PartnerVerifier:
     def verify(self, token_envelope: dict, expected_aud: str | None = None) -> dict:
         now = self.clock()
         expected_aud = expected_aud or self.audience
-        # 1. Локальная проверка подписи без сети (как требует схема локальной проверки Ed25519).
-        if not isinstance(token_envelope, dict) or token_envelope.get("namespace") != "aurum-pt":
+        # 1. Локальная проверка подписи без сети (как требует схема локальной проверки ML-DSA-65).
+        if not isinstance(token_envelope, dict) or token_envelope.get("namespace") != "aurum-pt" or token_envelope.get("alg") != aurum_sig.ALG:
             return {"valid": False, "reason_codes": ["bad_token_envelope"]}
         p = token_envelope.get("payload") or {}
-        if not ed25519_sig.verify_json_b64(self.server_pubkey, p, token_envelope.get("signature_b64", ""), "aurum-pt"):
+        if not aurum_sig.verify_json_b64(self.server_pubkey, p, token_envelope.get("signature_b64", ""), "aurum-pt"):
             return {"valid": False, "reason_codes": ["bad_signature"]}
         if p.get("aud") != expected_aud:
             return {"valid": False, "reason_codes": ["aud_mismatch"]}

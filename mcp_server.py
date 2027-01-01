@@ -14,7 +14,7 @@
     доменов через закрытый оракул (домены `trust: "skip"`, включая `regulator_block`, в выдачу агента не попадают).
 
 Запуск вручную или из конфигурации MCP агента:
-  python3 core/src/mcp_server.py --server-url http://... --server-pubkey-file path/server_ed25519.pub
+  python3 core/src/mcp_server.py --server-url http://... --server-pubkey-file path/server_mldsa65.pub
 Параметры также читаются из окружения: AURUM_ORACLE_URL, AURUM_ORACLE_PUBKEY_FILE, AURUM_CLIENT_KEY.
 """
 from __future__ import annotations
@@ -31,7 +31,7 @@ for _p in (HERE,):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import ed25519_sig  # noqa: E402
+import aurum_sig  # noqa: E402
 
 NS_FACT = "aurum-fact-passport"
 MCP_PROTOCOL_DEFAULT = "2025-06-18"
@@ -251,7 +251,8 @@ class AurumMCPTools:
             pass_sig = {
                 "namespace": NS_FACT,
                 "alg": "Ed25519",
-                "signature_b64": ed25519_sig.sign_json_b64(self.sign_priv, passport, NS_FACT),
+                "alg": aurum_sig.ALG,
+                "signature_b64": aurum_sig.sign_json_b64(self.sign_priv, passport, NS_FACT),
             }
         return {
             "ok": bool(resp.get("ok")),

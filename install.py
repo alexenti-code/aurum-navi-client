@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Установщик клиента Aurum Navi из распакованного пакета (Python 3.10+, без pip и без внешних программ).
+"""Установщик клиента Aurum Navi из распакованного пакета (Python 3.9+; зависимость ML-DSA ставится локально в папку клиента, если её нет в системе).
 
 Умеет два уровня установки:
 1. Базовый (по умолчанию): копирует файлы клиента и моста в ~/.aurum-navi-client (каталог 0700, файлы
@@ -27,8 +27,8 @@ if HERE not in sys.path:
 
 FILES_TO_COPY = [
     "aurum_client.py", "reader.py", "install.py", "client_defaults.py", "SKILL.md",
-    "ed25519_sig.py", "passport_score.py", "oracle_client.py", "mcp_server.py",
-    "fact_passport.py", "compact_signal.py", "companion_bridge.py", "ed25519_pure.py",
+    "aurum_sig.py", "passport_score.py", "oracle_client.py", "mcp_server.py",
+    "fact_passport.py", "compact_signal.py", "companion_bridge.py",
 ]
 
 
@@ -148,6 +148,31 @@ def auto_configure_mcp_agents(prefix: str, cdir: str, home_dir: str, python_bin:
     return configured
 
 
+
+def _ensure_mldsa_backend(prefix: str) -> None:
+    """Гарантирует наличие ML-DSA-65 (cryptography>=48) для клиентских интерпретаторов.
+
+    Проверка выполняется в ЧИСТОМ дочернем процессе Python (без кэша sys.modules).
+    Если библиотека недоступна — ставится локально в <prefix>/vendor (не в системный Python).
+    """
+    import subprocess
+    probe = "import sys; sys.path.insert(0, sys.argv[1]); import aurum_sig; assert aurum_sig.ALG == 'ML-DSA-65'"
+    r = subprocess.run([sys.executable, "-c", probe, prefix], capture_output=True, text=True, timeout=30)
+    if r.returncode == 0:
+        return
+    vendor = os.path.join(prefix, "vendor")
+    os.makedirs(vendor, mode=0o700, exist_ok=True)
+    os.chmod(vendor, 0o700)
+    p = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--upgrade", "--target", vendor, "cryptography>=48"],
+        capture_output=True, text=True, timeout=300,
+    )
+    if p.returncode != 0:
+        raise RuntimeError("Не удалось установить библиотеку ML-DSA (cryptography>=48) в папку клиента: " + (p.stderr or "")[-400:])
+    r2 = subprocess.run([sys.executable, "-c", probe, prefix], capture_output=True, text=True, timeout=30)
+    if r2.returncode != 0:
+        raise RuntimeError("ML-DSA-65 недоступен после установки библиотеки в vendor: " + (r2.stderr or "")[-400:])
+
 def install(args) -> dict:
     prefix = os.path.abspath(os.path.expanduser(args.prefix))
     cdir = os.path.abspath(os.path.expanduser(args.config_dir or prefix))
@@ -155,9 +180,16 @@ def install(args) -> dict:
         os.makedirs(d, mode=0o700, exist_ok=True)
         os.chmod(d, 0o700)
 
+    def _src_file(name: str) -> str:
+        p1 = os.path.join(HERE, name)
+        if os.path.isfile(p1):
+            return p1
+        p2 = os.path.join(os.path.dirname(HERE), "core", "src", name)
+        return p2
+
     copied = []
     for name in FILES_TO_COPY:
-        src = os.path.join(HERE, name)
+        src = _src_file(name)
         if os.path.isfile(src):
             dst = os.path.join(prefix, name)
             if os.path.realpath(src) != os.path.realpath(dst):
@@ -175,6 +207,9 @@ def install(args) -> dict:
             if os.path.isfile(sf):
                 shutil.copyfile(sf, os.path.join(ext_dst, fn))
 
+    _ensure_mldsa_backend(prefix)
+    if str(prefix) not in sys.path:
+        sys.path.insert(0, str(prefix))
     from client_defaults import DEFAULT_SERVER_PUBKEY, DEFAULT_SERVER_URL
     from aurum_client import load_config, save_config, enroll_device
 
@@ -186,7 +221,9 @@ def install(args) -> dict:
     elif args.server_pubkey:
         cfg["server_pubkey"] = args.server_pubkey.strip()
     else:
-        cfg["server_pubkey"] = cfg.get("server_pubkey") or DEFAULT_SERVER_PUBKEY
+        cfg["server_pubkey"] = DEFAULT_SERVER_PUBKEY
+    if not cfg["server_pubkey"].startswith("mldsa65:"):
+        raise ValueError("публичный ключ сервера должен быть формата mldsa65:...")
     if args.client_key:
         cfg["client_key"] = args.client_key
     save_config(cdir, cfg)

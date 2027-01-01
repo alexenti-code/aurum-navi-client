@@ -28,8 +28,13 @@ from urllib.request import Request, urlopen
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+# Режим запуска разработчика прямо из исходников репозитория (рядом лежит ../core/src):
+# в установленном пакете все модули уже лежат в одной плоской папке.
+_SRC_CORE = os.path.abspath(os.path.join(HERE, "..", "core", "src"))
+if os.path.isdir(_SRC_CORE) and _SRC_CORE not in sys.path:
+    sys.path.insert(1 if sys.path[0] == HERE else 0, _SRC_CORE)
 
-import ed25519_sig  # noqa: E402
+import aurum_sig  # noqa: E402
 import reader  # noqa: E402
 from client_defaults import CLIENT_VERSION, DEFAULT_SERVER_PUBKEY, DEFAULT_SERVER_URL  # noqa: E402
 from oracle_client import OracleClient, PrivateFileKeyStore  # noqa: E402
@@ -59,6 +64,8 @@ def load_config(cdir: str) -> dict:
             loaded = json.load(f)
         cfg.update(loaded)
         os.chmod(p, 0o600)
+    if not str(cfg.get("server_pubkey") or "").startswith("mldsa65:"):
+        cfg["server_pubkey"] = DEFAULT_SERVER_PUBKEY
     return cfg
 
 
@@ -78,16 +85,16 @@ def make_client(cdir: str, cfg: dict | None = None, timeout_s: float = 20.0) -> 
     cfg = cfg or load_config(cdir)
     if not cfg.get("server_pubkey"):
         raise RuntimeError("В конфигурации нет публичного ключа сервера (укажите --server-pubkey-file при install.py)")
-    ks = PrivateFileKeyStore(os.path.join(cdir, "device_key.pem"))
+    ks = PrivateFileKeyStore(os.path.join(cdir, "device_mldsa65.pem"))
     return OracleClient(cfg["server_url"], cfg["server_pubkey"], ks, client_key=cfg.get("client_key"),
                         timeout_s=timeout_s)
 
 
 def enroll_device(cfg: dict, cdir: str, code: str, timeout_s: float = 20.0) -> dict:
     # Приватный ключ генерируется и остаётся на этом компьютере в файле 0600; на сервер идёт только открытый ключ.
-    ks = PrivateFileKeyStore(os.path.join(cdir, "device_key.pem"))
+    ks = PrivateFileKeyStore(os.path.join(cdir, "device_mldsa65.pem"))
     client = OracleClient(cfg["server_url"], cfg["server_pubkey"], ks)
-    raw = json.dumps({"code": code, "device_pubkey": client.public_key_openssh}).encode("utf-8")
+    raw = json.dumps({"code": code, "device_pubkey": client.public_key_text}).encode("utf-8")
     req = Request(cfg["server_url"].rstrip("/") + "/v1/device/enroll", data=raw,
                   headers={"Content-Type": "application/json"}, method="POST")
     try:
@@ -250,7 +257,7 @@ def main(argv=None) -> int:
                 pass
         sig = None
         if r.get("passport"):
-            sig = ed25519_sig.sign_json_b64(client._priv, r["passport"], "aurum-fact-passport")
+            sig = aurum_sig.sign_json_b64(client._priv, r["passport"], "aurum-fact-passport")
         reported = None
         if not args.no_report and observations:
             try:
@@ -259,7 +266,7 @@ def main(argv=None) -> int:
             except Exception as e:
                 reported = {"report_error": type(e).__name__}
         r_out = {k: v for k, v in r.items() if k != "observation"}
-        r_out["fact_passport_signature"] = {"namespace": "aurum-fact-passport", "signature_b64": sig} if sig else None
+        r_out["fact_passport_signature"] = {"namespace": "aurum-fact-passport", "alg": aurum_sig.ALG, "signature_b64": sig} if sig else None
         r_out["observation_report"] = reported
         r_out["observations_sent_details"] = [
             {"domain": o["domain"], "channel": o["channel"], "http_status": o["http_status"], "ok": o["ok"], "reason_codes": o["reason_codes"]}
