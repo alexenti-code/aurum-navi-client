@@ -37,7 +37,7 @@ if os.path.isdir(_SRC_CORE) and _SRC_CORE not in sys.path:
 import aurum_sig  # noqa: E402
 import reader  # noqa: E402
 from client_defaults import CLIENT_VERSION, DEFAULT_SERVER_PUBKEY, DEFAULT_SERVER_URL  # noqa: E402
-from oracle_client import OracleClient, PrivateFileKeyStore  # noqa: E402
+from oracle_client import OracleClient, PrivateFileKeyStore, default_device_keystore  # noqa: E402
 
 DEFAULT_CONFIG_DIR = os.path.join(str(Path.home()), ".aurum-navi-client")
 
@@ -85,14 +85,14 @@ def make_client(cdir: str, cfg: dict | None = None, timeout_s: float = 20.0) -> 
     cfg = cfg or load_config(cdir)
     if not cfg.get("server_pubkey"):
         raise RuntimeError("В конфигурации нет публичного ключа сервера (укажите --server-pubkey-file при install.py)")
-    ks = PrivateFileKeyStore(os.path.join(cdir, "device_mldsa65.pem"))
+    ks = default_device_keystore(cdir)
     return OracleClient(cfg["server_url"], cfg["server_pubkey"], ks, client_key=cfg.get("client_key"),
                         timeout_s=timeout_s)
 
 
 def enroll_device(cfg: dict, cdir: str, code: str, timeout_s: float = 20.0) -> dict:
     # Приватный ключ генерируется и остаётся на этом компьютере в файле 0600; на сервер идёт только открытый ключ.
-    ks = PrivateFileKeyStore(os.path.join(cdir, "device_mldsa65.pem"))
+    ks = default_device_keystore(cdir)
     client = OracleClient(cfg["server_url"], cfg["server_pubkey"], ks)
     raw = json.dumps({"code": code, "device_pubkey": client.public_key_text}).encode("utf-8")
     req = Request(cfg["server_url"].rstrip("/") + "/v1/device/enroll", data=raw,
@@ -249,6 +249,15 @@ def main(argv=None) -> int:
                 expect[k.strip()] = v.strip()
 
         def _try_browser():
+            # При живом мосте в этой папке сначала — постоянная сессия на каноническом lk_step.py.
+            try:
+                import companion_bridge, lk_runner
+                if os.path.exists(companion_bridge.resolve_socket_path(cdir)):
+                    pre_s = lk_runner.fetch_via_session(args.url, config_dir=cdir, session="aurum-cli", wait_s=4)
+                    if isinstance(pre_s, dict) and pre_s.get("html"):
+                        return reader.fetch_measured(args.url, expect=expect, channel="session_owner", preloaded=pre_s)
+            except Exception:
+                pass
             try:
                 import companion_bridge
                 pre = companion_bridge.fetch_via_browser(args.url, config_dir=cdir)
@@ -322,7 +331,16 @@ def main(argv=None) -> int:
         sfn = None
         try:
             import companion_bridge
-            bfn = lambda url: companion_bridge.fetch_via_browser(url, config_dir=cdir)
+            def bfn(url):
+                try:
+                    import lk_runner
+                    if os.path.exists(companion_bridge.resolve_socket_path(cdir)):
+                        pre_s = lk_runner.fetch_via_session(url, config_dir=cdir, session="aurum-mcp", wait_s=4)
+                        if isinstance(pre_s, dict) and pre_s.get("html"):
+                            return pre_s
+                except Exception:
+                    pass
+                return companion_bridge.fetch_via_browser(url, config_dir=cdir)
             sfn = lambda q, max_chars: companion_bridge.search_via_browser(q, config_dir=cdir, max_results=20)
         except Exception:
             bfn = None

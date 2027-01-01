@@ -520,7 +520,7 @@ class MCPServerStdio:
 
 
 def build_default_tools_from_args(args) -> AurumMCPTools:
-    from oracle_client import OracleClient, KeychainStore, PrivateFileKeyStore
+    from oracle_client import OracleClient, KeychainStore, PrivateFileKeyStore, default_device_keystore
 
     server_url = args.server_url or os.environ.get("AURUM_ORACLE_URL", "")
     pub_file = args.server_pubkey_file or os.environ.get("AURUM_ORACLE_PUBKEY_FILE", "")
@@ -534,7 +534,7 @@ def build_default_tools_from_args(args) -> AurumMCPTools:
         if args.keystore_path:
             ks = PrivateFileKeyStore(args.keystore_path)
         else:
-            ks = KeychainStore()
+            ks = default_device_keystore(os.path.join(os.path.expanduser("~"), ".aurum-navi-client"))
         oracle_client = OracleClient(server_url, server_pub, ks, client_key=client_key)
     return AurumMCPTools(oracle_client=oracle_client)
 

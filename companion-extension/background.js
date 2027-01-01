@@ -276,6 +276,256 @@ async function openAndRead(msg) {
   }
 }
 
+
+// ── Шаговые команды сессии для канонического lk_step.py (контракт ответа WebbridgeA) ──
+let lastAgentWindowId = null;
+const hostLastNavAt = {};
+
+function okStep(data) {
+  return { success: true, data: data || {}, error: null };
+}
+
+function errStep(msg) {
+  return { error: String(msg || "browser_step_error"), success: false, data: { error: String(msg || "browser_step_error") } };
+}
+
+function firstInjected(res) {
+  if (Array.isArray(res) && res.length && res[0]) return res[0].result;
+  if (res && typeof res === "object" && "result" in res) return res.result;
+  return null;
+}
+
+// Подписанные выражения lk_step.py исполняем через Chrome DevTools Protocol (Runtime.evaluate).
+// CDP исполняет выражение в основном мире страницы и не подчиняется запрету 'unsafe-eval' в контексте расширения.
+const cdpAttachedTabs = new Set();
+
+chrome.debugger.onDetach.addListener((source) => {
+  if (source && source.tabId) cdpAttachedTabs.delete(source.tabId);
+});
+
+async function ensureCdpTab(tabId) {
+  if (cdpAttachedTabs.has(tabId)) return;
+  await chrome.debugger.attach({ tabId: tabId }, "1.3");
+  cdpAttachedTabs.add(tabId);
+  try { await chrome.debugger.sendCommand({ tabId: tabId }, "Runtime.enable", {}); } catch (e) {}
+}
+
+async function cdpEvalValue(tabId, code) {
+  await ensureCdpTab(tabId);
+  const r = await chrome.debugger.sendCommand({ tabId: tabId }, "Runtime.evaluate", {
+    expression: String(code || ""), returnByValue: true, awaitPromise: false
+  });
+  if (r && r.exceptionDetails) {
+    const ex = r.exceptionDetails.exception || {};
+    return { value: null, error: String(ex.description || ex.value || r.exceptionDetails.text || "JS error") };
+  }
+  const v = (r && r.result && "value" in r.result) ? r.result.value : null;
+  return { value: v === undefined ? null : v };
+}
+
+function lkClickInPage(selector) {
+  var el = document.querySelector(selector);
+  if (!el) return { __err: "элемент не найден: " + selector };
+  try { el.scrollIntoView({ block: "center", inline: "center" }); } catch (e) {}
+  try { if (typeof el.focus === "function") el.focus(); } catch (e) {}
+  el.click();
+  return { tag: (el.tagName || "").toLowerCase(), text: String(el.innerText || el.textContent || el.value || "").slice(0, 80) };
+}
+
+function lkFillInPage(selector, value) {
+  var el = document.querySelector(selector);
+  if (!el) return { __err: "поле не найдено: " + selector };
+  var val = String(value == null ? "" : value);
+  try { el.focus(); } catch (e) {}
+  if (el.isContentEditable) {
+    el.textContent = val;
+    el.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    return { ok: true };
+  }
+  var tag = (el.tagName || "").toUpperCase();
+  var proto = tag === "TEXTAREA" ? HTMLTextAreaElement.prototype : (tag === "SELECT" ? HTMLSelectElement.prototype : HTMLInputElement.prototype);
+  var desc = Object.getOwnPropertyDescriptor(proto, "value");
+  if (desc && desc.set) desc.set.call(el, val); else el.value = val;
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+  return { ok: true };
+}
+
+function lkSendKeysInPage(keysStr) {
+  var s = String(keysStr || "");
+  var target = document.activeElement || document.body;
+  if (!target) return { dispatched: 0 };
+  if (s === "enter" || s === "Enter" || s === "return") {
+    var opts = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
+    var kd = new KeyboardEvent("keydown", opts);
+    var notCancelled = target.dispatchEvent(kd);
+    try { target.dispatchEvent(new KeyboardEvent("keypress", opts)); } catch (e) {}
+    try { target.dispatchEvent(new KeyboardEvent("keyup", opts)); } catch (e) {}
+    if (notCancelled) {
+      var form = target.form || (target.closest && target.closest("form"));
+      if (form) {
+        if (typeof form.requestSubmit === "function") form.requestSubmit();
+        else form.submit();
+      }
+    }
+    return { dispatched: 1 };
+  }
+  // Обычный текстовый ввод в активное поле через нативный сеттер (не печатаем значение в ответе).
+  if (target.isContentEditable) {
+    target.textContent = (target.textContent || "") + s;
+    target.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    return { dispatched: 1 };
+  }
+  if (typeof target.value === "string") {
+    var tag = (target.tagName || "").toUpperCase();
+    var proto = tag === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    var desc = Object.getOwnPropertyDescriptor(proto, "value");
+    var next = (target.value || "") + s;
+    if (desc && desc.set) desc.set.call(target, next); else target.value = next;
+    target.dispatchEvent(new Event("input", { bubbles: true }));
+    target.dispatchEvent(new Event("change", { bubbles: true }));
+    return { dispatched: s.split(/\s+/).filter(Boolean).length || 1 };
+  }
+  return { dispatched: 0 };
+}
+
+function lkReadTextInPage(maxChars) {
+  var txt = (document.body && document.body.innerText) ? document.body.innerText : "";
+  return {
+    url: location.href || "",
+    title: document.title || "",
+    text: String(txt).slice(0, Math.max(100, Number(maxChars) || 20000))
+  };
+}
+
+async function getOrCreateAgentWindow() {
+  if (lastAgentWindowId !== null) {
+    try {
+      await chrome.windows.get(lastAgentWindowId);
+      return lastAgentWindowId;
+    } catch (e) {
+      lastAgentWindowId = null;
+    }
+  }
+  try {
+    const st = await chrome.storage.local.get(["aurumAgentWindowId"]);
+    const wid = st && st.aurumAgentWindowId;
+    if (typeof wid === "number") {
+      try { await chrome.windows.get(wid); lastAgentWindowId = wid; return wid; } catch (e) {}
+    }
+  } catch (e) {}
+  const win = await chrome.windows.create({ width: 1100, height: 800, focused: false });
+  lastAgentWindowId = win.id;
+  try { await chrome.storage.local.set({ aurumAgentWindowId: win.id }); } catch (e) {}
+  return win.id;
+}
+
+async function executeBrowserCmd(msg) {
+  const jobId = msg.job_id;
+  const cmd = String(msg.cmd || "");
+  const args = msg.args && typeof msg.args === "object" ? msg.args : {};
+  const timeoutMs = Math.min(90000, Math.max(5000, Number(msg.timeout_s || 35) * 1000));
+
+  try {
+    if (cmd === "action_begin") {
+      return { type: "job_result", job_id: jobId, ok: true, result: okStep({ session: String(args.label || "aurum"), bridge: "companion" }) };
+    }
+
+    if (cmd === "navigate") {
+      const rawUrl = String(args.url || "");
+      let u;
+      try { u = new URL(rawUrl); } catch (e) { return { type: "job_result", job_id: jobId, ok: false, result: errStep("bad_url") }; }
+      if (u.protocol !== "http:" && u.protocol !== "https:") {
+        return { type: "job_result", job_id: jobId, ok: false, result: errStep("bad_url_scheme") };
+      }
+      // Вежливость на стороне расширения: между переходами на один домен пауза не меньше 1,5 с.
+      const host = u.hostname.toLowerCase();
+      const prev = Number(hostLastNavAt[host] || 0);
+      const gap = Date.now() - prev;
+      if (gap < 1500) await new Promise(r => setTimeout(r, 1500 - gap));
+      hostLastNavAt[host] = Date.now();
+
+      let tabId = null;
+      if (args.tabId !== undefined && args.tabId !== null && args.tabId !== "") {
+        const tid = Number(args.tabId);
+        try { await chrome.tabs.get(tid); tabId = tid; } catch (e) { tabId = null; }
+      }
+      if (tabId === null || args.newTab) {
+        const wid = await getOrCreateAgentWindow();
+        const tab = await chrome.tabs.create({ windowId: wid, url: u.href, active: true });
+        tabId = tab.id;
+      } else {
+        await chrome.tabs.update(tabId, { url: u.href, active: true });
+      }
+      try { await waitTabComplete(tabId, Math.min(15000, timeoutMs - 1000)); } catch (e) {}
+      return { type: "job_result", job_id: jobId, ok: true, result: okStep({ tabId: tabId, url: u.href }) };
+    }
+
+    if (cmd === "closeTab") {
+      const tid = Number(args.tabId);
+      if (tid) {
+        if (cdpAttachedTabs.has(tid)) {
+          try { await chrome.debugger.detach({ tabId: tid }); } catch (e) {}
+          cdpAttachedTabs.delete(tid);
+        }
+        try { await chrome.tabs.remove(tid); } catch (e) {}
+      }
+      return { type: "job_result", job_id: jobId, ok: true, result: okStep({ closed: true, tabId: tid }) };
+    }
+
+    const tid = Number(args.tabId);
+    if (!tid || !isFinite(tid)) {
+      return { type: "job_result", job_id: jobId, ok: false, result: errStep("tabId не задан для команды " + cmd) };
+    }
+
+    if (cmd === "evaluate") {
+      const r = await cdpEvalValue(tid, String(args.code || ""));
+      if (r.error) return { type: "job_result", job_id: jobId, ok: true, result: okStep({ value: null, error: String(r.error) }) };
+      return { type: "job_result", job_id: jobId, ok: true, result: okStep({ value: r.value }) };
+    }
+    if (cmd === "web_readText") {
+      const res = await chrome.scripting.executeScript({
+        target: { tabId: tid }, func: lkReadTextInPage, args: [Number(args.maxChars) || 20000]
+      });
+      return { type: "job_result", job_id: jobId, ok: true, result: okStep(firstInjected(res) || {}) };
+    }
+    if (cmd === "click" || cmd === "mouseClick") {
+      const res = await chrome.scripting.executeScript({
+        target: { tabId: tid }, func: lkClickInPage, args: [String(args.selector || "")]
+      });
+      const r = firstInjected(res) || {};
+      if (r.__err) return { type: "job_result", job_id: jobId, ok: false, result: errStep(r.__err) };
+      return { type: "job_result", job_id: jobId, ok: true, result: okStep(r) };
+    }
+    if (cmd === "fill") {
+      const res = await chrome.scripting.executeScript({
+        target: { tabId: tid }, func: lkFillInPage, args: [String(args.selector || ""), String(args.value == null ? "" : args.value)]
+      });
+      const r = firstInjected(res) || {};
+      if (r.__err) return { type: "job_result", job_id: jobId, ok: false, result: errStep(r.__err) };
+      return { type: "job_result", job_id: jobId, ok: true, result: okStep(r) };
+    }
+    if (cmd === "sendKeys") {
+      const res = await chrome.scripting.executeScript({
+        target: { tabId: tid }, func: lkSendKeysInPage, args: [String(args.keys || "")]
+      });
+      return { type: "job_result", job_id: jobId, ok: true, result: okStep(firstInjected(res) || { dispatched: 0 }) };
+    }
+    if (cmd === "screenshot") {
+      const t = await chrome.tabs.get(tid);
+      await chrome.tabs.update(tid, { active: true });
+      await new Promise(r => setTimeout(r, 150));
+      const dataUrl = await chrome.tabs.captureVisibleTab(t.windowId, { format: "png" });
+      const b64 = String(dataUrl || "").split(",")[1] || "";
+      return { type: "job_result", job_id: jobId, ok: true, result: okStep({ data: b64, format: "png" }) };
+    }
+    return { type: "job_result", job_id: jobId, ok: false, result: errStep("неизвестная команда моста: " + cmd) };
+  } catch (e) {
+    return { type: "job_result", job_id: jobId, ok: false, result: errStep(String((e && e.message) || e || "bridge_step_error")) };
+  }
+}
+
+
 function onNativeMessage(msg) {
   if (!msg || typeof msg !== "object") return;
   if (msg.type === "search_web") {
@@ -285,6 +535,11 @@ function onNativeMessage(msg) {
   } else if (msg.type === "open_url") {
     openAndRead(msg).then(sendNative).catch((e) => {
       sendNative({ type: "job_result", job_id: msg.job_id, ok: false, status: 0, transport_error: "bridge_exception", html: "" });
+    });
+  } else if (msg.type === "browser_cmd") {
+    executeBrowserCmd(msg).then(sendNative).catch((e) => {
+      sendNative({ type: "job_result", job_id: msg.job_id, ok: false,
+                   result: { error: String((e && e.message) || e || "bridge_cmd_exception"), success: false } });
     });
   } else if (msg.type === "ping") {
     sendNative({ type: "pong", ts: Date.now() });

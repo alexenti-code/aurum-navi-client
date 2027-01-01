@@ -13,9 +13,11 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -27,13 +29,29 @@ KEYCHAIN_SERVICE = "aurum-navi/device-key"
 DEVICE_ID_ACCOUNT = "device-key-mldsa65-pem"
 
 
+def _login_keychain_path() -> str:
+    """Путь к настоящей login-связке текущего UID через базу учётных записей (не через $HOME).
+
+    Нужно, чтобы изолированные профили с подменённой переменной HOME (например Клиент №2
+    в своём домашнем каталоге на том же Mac) не заставляли security искать пустую связку
+    во временном каталоге и не зависали на запросе пароля к ней.
+    """
+    import pwd
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except Exception:
+        home = os.path.expanduser("~")
+    return os.path.join(home, "Library", "Keychains", "login.keychain-db")
+
+
 class KeychainStore:
     """Запись и чтение строкового приватного ключа в Keychain через security -i (stdin)."""
 
-    def __init__(self, service: str = KEYCHAIN_SERVICE, account: str = DEVICE_ID_ACCOUNT, runner=None):
+    def __init__(self, service: str = KEYCHAIN_SERVICE, account: str = DEVICE_ID_ACCOUNT, runner=None, keychain_path: str | None = None):
         self.service = service
         self.account = account
         self.runner = runner or subprocess.run
+        self.keychain_path = keychain_path or _login_keychain_path()
 
     @staticmethod
     def _validate_component(s: str) -> None:
@@ -46,7 +64,8 @@ class KeychainStore:
         self._validate_component(self.account)
         # Приватный ключ ML-DSA PEM содержит переносы строк — кодируем в base64 перед записью в Keychain.
         b64_val = base64.b64encode(secret_value.encode("utf-8")).decode("ascii")
-        cmd = f'add-generic-password -U -s "{self.service}" -a "{self.account}" -w "{b64_val}"\n'
+        self._validate_component(self.keychain_path)
+        cmd = f'add-generic-password -U -s "{self.service}" -a "{self.account}" -w "{b64_val}" "{self.keychain_path}"\n'
         proc = self.runner(["/usr/bin/security", "-i"], input=cmd.encode("utf-8"),
                            capture_output=True, timeout=20)
         if proc.returncode != 0:
@@ -58,7 +77,7 @@ class KeychainStore:
 
     def get(self) -> str | None:
         proc = self.runner(
-            ["/usr/bin/security", "find-generic-password", "-s", self.service, "-a", self.account, "-w"],
+            ["/usr/bin/security", "find-generic-password", "-s", self.service, "-a", self.account, "-w", self.keychain_path],
             capture_output=True, timeout=15,
         )
         if proc.returncode != 0:
@@ -95,6 +114,66 @@ class PrivateFileKeyStore:
             return None
         with open(self.key_path, "r", encoding="utf-8") as f:
             return f.read()
+
+
+def device_keychain_account(cdir: str) -> str:
+    """Отдельная запись Связки ключей на каждую папку конфигурации клиента.
+
+    Папка Клиента №1 (~/.aurum-navi-client) и изолированная папка Клиента №2 не делят
+    один слот в общей Связке ключей пользователя macOS — ключи не перезаписывают друг друга.
+    """
+    h = hashlib.sha256(os.path.abspath(cdir).encode("utf-8")).hexdigest()[:16]
+    return "device-mldsa65-" + h
+
+
+def default_device_keystore(cdir: str, backend: str | None = None, keystore_instance=None, trash_fn=None):
+    """Единая фабрика хранения ключа устройства для CLI, установщика и MCP.
+
+    macOS (режим auto): приватный ключ живёт в Связке ключей macOS через KeychainStore.
+    Старый файл <cdir>/device_mldsa65.pem переносится в Связку с проверкой отпечатка ключа
+    после обратного чтения; только после успешной сверки файл убирается в Корзину
+    (/usr/bin/trash — восстановимо, без безвозвратного удаления). Если Связка недоступна —
+    ошибка явно поднимается, а не молчаливая запись нового ключа в файл.
+
+    Linux / Windows и явный backend="file": файловое хранилище 0600 в папке 0700
+    (переход на DPAPI/Secret Service — отдельная задача в ЗАДАЧИ.md).
+    """
+    chosen = (backend or os.environ.get("AURUM_KEYSTORE_BACKEND", "auto")).strip().lower()
+    if chosen == "auto":
+        chosen = "keychain" if sys.platform == "darwin" else "file"
+
+    if chosen == "keychain":
+        ks = keystore_instance or KeychainStore(
+            service=KEYCHAIN_SERVICE, account=device_keychain_account(cdir),
+        )
+        legacy = os.path.join(cdir, "device_mldsa65.pem")
+        if not ks.get() and os.path.isfile(legacy):
+            import aurum_sig
+            with open(legacy, encoding="utf-8") as f:
+                pem = f.read()
+            priv_before = aurum_sig.load_private_key_pem(pem.encode("utf-8"))
+            fp_before = aurum_sig.public_key_fingerprint_sha256(priv_before.public_key())
+            ks.set(pem)
+            got = ks.get()
+            if not got:
+                raise RuntimeError("Связка ключей не вернула ключ после записи — миграция остановлена, файл сохранён")
+            fp_after = aurum_sig.public_key_fingerprint_sha256(
+                aurum_sig.load_private_key_pem(got.encode("utf-8")).public_key()
+            )
+            if fp_before != fp_after:
+                raise RuntimeError("Ключ в Связке ключей не совпал с файлом — миграция отменена, файл сохранён")
+            if trash_fn is not None:
+                trash_fn(legacy)
+            else:
+                try:
+                    subprocess.run(["/usr/bin/trash", legacy], check=True, capture_output=True, timeout=15)
+                except Exception:
+                    os.replace(legacy, legacy + ".migrated-bak")
+        return ks
+
+    if chosen == "file":
+        return PrivateFileKeyStore(os.path.join(cdir, "device_mldsa65.pem"))
+    raise ValueError("неизвестный backend хранения ключа: " + str(chosen))
 
 
 class OracleClient:

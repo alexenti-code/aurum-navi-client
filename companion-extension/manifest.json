@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
   "name": "Aurum Navi — мост к браузеру",
-  "version": "0.2.0",
-  "description": "Позволяет вашему ИИ-агенту через клиент Aurum Navi читать сайты в вашем браузере (фоновая вкладка открывается и сразу закрывается).",
+  "version": "0.4.0",
+  "description": "Позволяет вашему ИИ-агенту читать сайты и выполнять шаги (формы, фильтры, вкладки сессии) в отдельном служебном окне вашего браузера через клиент Aurum Navi.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3tUrR3mjaZaSOlCdxekibMpBe2AyHReDd76via8Fp720eyiCb2l6B60YUht5D8BWVqzuPZ9gyO9hAd7ln7dkdOP8Y09nI28wWLP8EPY3u/K9cI0vi/+kXN0HWYL6XFUIEuIvzapdJv12Y1PDOAxHArkCo+asWNEq9WG9gyZXQIom8Tv3/+dW0N6KrWwIzy0zHfjnzBdbw5RvQMDFjY9dH0s7ck3kj2pJJMSUF/sCEdNO8B6a5zMuUU/5m9E1kAYYbGWK5Nma/I7/rZ5JgRVbaqSe6BV13PxO6Hl9j1BpnB6VjIPkyp3yvAwBgau5hccxNSk8BbzbyPVo5wB0spmYMwIDAQAB",
   "permissions": [
     "nativeMessaging",
     "tabs",
     "scripting",
-    "storage"
+    "storage",
+    "debugger"
   ],
   "host_permissions": [
     "<all_urls>"

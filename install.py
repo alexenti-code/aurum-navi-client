@@ -27,6 +27,7 @@ if HERE not in sys.path:
 
 FILES_TO_COPY = [
     "aurum_client.py", "reader.py", "install.py", "client_defaults.py", "SKILL.md",
+    "lk_step.py", "lk_runner.py", "aurum_wb_adapter.py",
     "aurum_sig.py", "passport_score.py", "oracle_client.py", "mcp_server.py",
     "fact_passport.py", "compact_signal.py", "companion_bridge.py",
 ]
@@ -268,7 +269,7 @@ def install(args) -> dict:
     auto_mcp_written: list[str] = []
     if getattr(args, "auto_setup", False):
         from companion_bridge import install_native_host
-        bridge_info = install_native_host(prefix, cdir, home_dir=getattr(args, "home_dir", "") or None)
+        bridge_info = install_native_host(prefix, cdir, home_dir=getattr(args, "home_dir", "") or None, user_data_dirs=getattr(args, "browser_user_data_dir", None))
         auto_mcp_written = auto_configure_mcp_agents(prefix, cdir, args.home_dir or os.path.expanduser("~"), sys.executable)
 
     return {
@@ -295,6 +296,7 @@ def main(argv=None) -> int:
     ap.add_argument("--auto-setup", action="store_true", help="Также настроить расширение-мост и конфиги ИИ-агентов (с бэкапами)")
     ap.add_argument("--home-dir", default="", help="Переопределение домашней папки (используется в тестах)")
     ap.add_argument("--human", action="store_true", help="Печатать понятный человеку отчёт вместо сырого JSON")
+    ap.add_argument("--browser-user-data-dir", action="append", default=[], help="Дополнительный каталог профиля браузера (--user-data-dir) для регистрации моста")
     args = ap.parse_args(argv)
     res = install(args)
     if args.human:

@@ -185,9 +185,33 @@ class NativeBridgeHost:
             with self.cond:
                 self.pending.pop(job_id, None)
 
+    def browser_cmd(self, name: str, args: dict | None = None, timeout_s: float = 40.0, meta: dict | None = None) -> dict:
+        """Обобщённый шаг браузера (контракт WebbridgeA) через расширение, без закрытия вкладки сессии."""
+        if not self.is_bridge_alive():
+            return {"error": "browser_bridge_offline: расширение-мост Aurum Navi не подключено в браузере"}
+        job_id = uuid.uuid4().hex
+        entry = {"event": threading.Event(), "result": None}
+        with self.cond:
+            self.pending[job_id] = entry
+        try:
+            msg = {"type": "browser_cmd", "job_id": job_id, "cmd": str(name),
+                   "args": args or {}, "timeout_s": float(timeout_s), "meta": meta or {}}
+            if not self.send_native(msg):
+                return {"error": "browser_bridge_offline: не удалось отправить команду расширению"}
+            if not entry["event"].wait(float(timeout_s)):
+                return {"error": f"browser bridge timeout ({int(float(timeout_s))} s): расширение не ответило вовремя"}
+            r = entry["result"] or {}
+            res = r.get("result")
+            if isinstance(res, dict):
+                return res
+            return {"error": str(r.get("transport_error") or "ошибка ответа расширения")}
+        finally:
+            with self.cond:
+                self.pending.pop(job_id, None)
+
     def _serve_local_client(self, conn: socket.socket) -> None:
         try:
-            conn.settimeout(40.0)
+            conn.settimeout(45.0)
             f = conn.makefile("rb")
             try:
                 line = f.readline(65536)
@@ -200,7 +224,17 @@ class NativeBridgeHost:
             except ValueError:
                 req = {}
             kind = str(req.get("kind") or "fetch")
-            if kind == "search":
+            if kind == "browser_cmd":
+                ts = float(req.get("timeout_s") or 40.0)
+                try:
+                    conn.settimeout(max(45.0, ts + 15.0))
+                except OSError:
+                    pass
+                out = self.browser_cmd(
+                    str(req.get("cmd") or ""), req.get("args") if isinstance(req.get("args"), dict) else {},
+                    timeout_s=ts, meta=req.get("meta") if isinstance(req.get("meta"), dict) else None,
+                )
+            elif kind == "search":
                 q = str(req.get("query") or "")
                 if not q.strip():
                     out = {"items": [], "transport_error": "empty_query"}
@@ -384,7 +418,48 @@ def search_via_browser(query: str, config_dir: str | None = None, max_results: i
             pass
 
 
-def install_native_host(prefix: str, config_dir: str, home_dir: str | None = None, extension_id: str = EXTENSION_ID) -> dict:
+
+def browser_cmd_via_bridge(cmd: str, args: dict | None = None, config_dir: str | None = None,
+                           timeout_s: float = 40.0, meta: dict | None = None) -> dict:
+    """Локальный клиентский вызов шага браузера через сокет моста (возвращает ответ формата WebbridgeA)."""
+    cdir = os.path.abspath(os.path.expanduser(config_dir or default_config_dir()))
+    try:
+        sock_path = resolve_socket_path(cdir)
+    except Exception:
+        sock_path = os.path.join(cdir, "browser_bridge.sock")
+    if not os.path.exists(sock_path):
+        return {"error": "browser_bridge_offline: локальный сокет моста не найден (браузер с расширением не запущен)"}
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(max(15.0, float(timeout_s) + 15.0))
+        s.connect(sock_path)
+        req = {"kind": "browser_cmd", "cmd": str(cmd), "args": args or {},
+               "timeout_s": float(timeout_s), "meta": meta or {}}
+        s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+        chunks = bytearray()
+        while len(chunks) < 12 * 1024 * 1024:
+            part = s.recv(65536)
+            if not part:
+                break
+            chunks.extend(part)
+        line = bytes(chunks).splitlines()[0] if chunks else b""
+        if not line:
+            return {"error": "bridge_empty_reply: мост вернул пустой ответ"}
+        obj = json.loads(line.decode("utf-8"))
+        return obj if isinstance(obj, dict) else {"error": "bridge_bad_reply"}
+    except socket.timeout:
+        return {"error": "таймаут ожидания ответа моста браузера"}
+    except Exception as e:
+        return {"error": f"bridge_unreachable_{type(e).__name__}"}
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def install_native_host(prefix: str, config_dir: str, home_dir: str | None = None, extension_id: str = EXTENSION_ID,
+                        user_data_dirs: list[str] | None = None) -> dict:
     """Регистрирует разрешение браузеру запускать наш мост (только при явном флаге автоустановки)."""
     prefix = os.path.abspath(prefix)
     config_dir = os.path.abspath(config_dir)
@@ -415,20 +490,26 @@ def install_native_host(prefix: str, config_dir: str, home_dir: str | None = Non
     }
     rel_dirs = [
         "Library/Application Support/Google/Chrome/NativeMessagingHosts",
+        "Library/Application Support/Google/Chrome for Testing/NativeMessagingHosts",
         "Library/Application Support/Yandex/YandexBrowser/NativeMessagingHosts",
         "Library/Application Support/Chromium/NativeMessagingHosts",
         ".config/google-chrome/NativeMessagingHosts",
         ".config/chromium/NativeMessagingHosts",
         ".config/yandex-browser/NativeMessagingHosts",
     ]
-    written = []
+    target_dirs = []
     for rel in rel_dirs:
         is_linux_path = rel.startswith(".config/")
         if is_linux_path and sys.platform != "linux":
             continue
         if not is_linux_path and sys.platform == "linux" and "Library" in rel:
             continue
-        target_dir = os.path.join(home, rel)
+        target_dirs.append(os.path.join(home, rel))
+    for udd in (user_data_dirs or []):
+        if str(udd).strip():
+            target_dirs.append(os.path.join(os.path.abspath(os.path.expanduser(str(udd))), "NativeMessagingHosts"))
+    written = []
+    for target_dir in target_dirs:
         os.makedirs(target_dir, mode=0o700, exist_ok=True)
         mp = os.path.join(target_dir, NATIVE_HOST_NAME + ".json")
         tmp = mp + ".tmp"
@@ -461,8 +542,28 @@ def main(argv=None) -> int:
     ph.add_argument("--config-dir", default=default_config_dir())
     args = ap.parse_args(argv)
     if args.cmd == "native-host":
-        host = NativeBridgeHost(args.config_dir)
-        return host.run()
+        import traceback
+        log_path = os.path.join(os.path.abspath(args.config_dir), "bridge_host.log")
+        try:
+            os.makedirs(os.path.dirname(log_path), mode=0o700, exist_ok=True)
+            lfd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            os.fchmod(lfd, 0o600)
+            with os.fdopen(lfd, "w", encoding="utf-8") as lf:
+                lf.write(f"{int(time.time())} native-host start pid={os.getpid()}\n")
+        except OSError:
+            pass
+        try:
+            host = NativeBridgeHost(args.config_dir)
+            rc = host.run()
+            with open(log_path, "a", encoding="utf-8") as lf:
+                os.chmod(log_path, 0o600)
+                lf.write(f"{int(time.time())} native-host exit rc={rc}\n")
+            return rc
+        except Exception as e:
+            with open(log_path, "a", encoding="utf-8") as lf:
+                os.chmod(log_path, 0o600)
+                lf.write("native-host exception: " + traceback.format_exc()[-500:] + "\n")
+            raise
     return 2
 
 
