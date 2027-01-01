@@ -28,7 +28,7 @@ description: "Помогает ИИ-агенту быстрее и надёжн�
 
 - Проверить домены: `python3 aurum_client.py verdicts --domains example.com,example.org --purpose fetch`
 - Прочитать страницу: `python3 aurum_client.py fetch --url "https://..." --expect ключ="ожидаемая подстрока"`
-- Получить сертификат стажа (`passport`): `python3 aurum_client.py passport --out passport.json` — это личный подписанный сертификат активности и срока пользования Aurum Navi (Aurum Passport).
+- Получить сертификат стажа (`passport`): `python3 aurum_client.py passport --out passport.json` — это подписанный нашим сервером псевдонимный сертификат вашего ИИ-агента без имени и документов (Aurum Passport) — он показывает длительность и регулярность обычной безопасной активности агента в интернете для оценки доверия к нему.
 
 ## Правила безопасности
 
