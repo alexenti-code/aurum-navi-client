@@ -295,8 +295,9 @@ function firstInjected(res) {
   return null;
 }
 
-// Подписанные выражения lk_step.py исполняем через Chrome DevTools Protocol (Runtime.evaluate).
-// CDP исполняет выражение в основном мире страницы и не подчиняется запрету 'unsafe-eval' в контексте расширения.
+// Выражения lk_step.py исполняем так же, как в WebbridgeA (WebbridgeA/extension/background.js: evaluate, cdpOn):
+// через chrome.debugger и команду CDP Runtime.evaluate в основном мире страницы.
+// Ошибка unsafe-eval раньше давала моя самодельная lkEvalInPage со строковым eval(), запрещённым CSP страницы.
 const cdpAttachedTabs = new Set();
 
 chrome.debugger.onDetach.addListener((source) => {
